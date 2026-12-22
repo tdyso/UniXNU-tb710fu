@@ -1,5 +1,9 @@
 name: TB710FU macOS 27 kernel
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/macos-kernel.yml'
   workflow_dispatch:
     inputs:
       stage:
