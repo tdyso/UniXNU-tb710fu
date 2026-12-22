@@ -1,9 +1,5 @@
 name: TB710FU macOS 27 kernel
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/macos-kernel.yml'
   workflow_dispatch:
     inputs:
       stage:
@@ -15,7 +11,7 @@ permissions:
   contents: read
 concurrency:
   group: tb710fu-macos-cloud
-  cancel-in-progress: true
+  cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -199,7 +195,7 @@ jobs:
       # upstream.lock.json.  unixnu re-verifies that digest before use and re-decodes on
       # a mismatch, so a restored copy cannot smuggle in a different kernelcache.
       - name: Restore the verified macOS kernelcache input
-        if: (inputs.stage || 'prelink') == 'prelink' || (inputs.stage || 'prelink') == 'ufs-integrated'
+        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
         id: restore-kernelcache
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4.3.0
@@ -208,22 +204,22 @@ jobs:
           key: ${{ steps.cache-key.outputs.ipsw-key }}
           fail-on-cache-miss: false
       - name: Strictly prelink the native kernel from this job
-        if: (inputs.stage || 'prelink') == 'prelink' || (inputs.stage || 'prelink') == 'ufs-integrated'
+        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/ci_kernel.py prelink
       - name: Build TB710FU CoreAudio HAL speaker plugin
-        if: ((inputs.stage || 'prelink') == 'prelink' || (inputs.stage || 'prelink') == 'ufs-integrated') && hashFiles('scripts/build-tb710fu-audio-hal.py') != ''
+        if: (inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated') && hashFiles('scripts/build-tb710fu-audio-hal.py') != ''
         run: python3 scripts/build-tb710fu-audio-hal.py .work/artifacts/audio-hal arm64e-apple-macos15.0
       - name: Save the verified macOS kernelcache input
-        if: success() && ((inputs.stage || 'prelink') == 'prelink' || (inputs.stage || 'prelink') == 'ufs-integrated') && steps.restore-kernelcache.outputs.cache-hit != 'true'
+        if: success() && (inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated') && steps.restore-kernelcache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4.3.0
         with:
           path: .work/UniXNU/out/ipsw/*/kernelcache.decompressed
           key: ${{ steps.cache-key.outputs.ipsw-key }}
       - name: Compile the pinned TB710FU UFS source adapter
-        if: (inputs.stage || 'prelink') == 'ufs-source'
+        if: inputs.stage == 'ufs-source'
         env:
           UNIXNU_XNU_ARCH: arm64e
           UNIXNU_IOS_VERSION: '27.0'
@@ -240,7 +236,7 @@ jobs:
           cp "$adapter/host-tests.json" .work/artifacts/ufs-adapter-host-tests.json
           cat "$adapter/build-report.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify the fileset with the production DarwinBoot parser
-        if: (inputs.stage || 'prelink') == 'prelink' || (inputs.stage || 'prelink') == 'ufs-integrated'
+        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
         run: |
           set -euo pipefail
           work=$(cat .work/resolved-work.txt)
@@ -248,7 +244,7 @@ jobs:
           python3 tools/verify/verify_kernel_l2.py --kernel "$work/kernel/kernel.macho" --archive "$work/tree/build/tb710fu-a750/libTb710fuA750.a" --report .work/artifacts/l2-gpu-verify.json
           [ -f "$work/tree/build/tb710fu-a750/build-report.json" ] && cp "$work/tree/build/tb710fu-a750/build-report.json" .work/artifacts/tb710fu-a750-build-report.json
       - name: Build unixnu-wpa_supplicant for macOS arm64e
-        if: (inputs.stage || 'prelink') == 'prelink' || (inputs.stage || 'prelink') == 'ufs-integrated'
+        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
         run: |
           set -euo pipefail
           work=$(cat .work/resolved-work.txt)
@@ -263,7 +259,7 @@ jobs:
           cp drivers/Ath12kWifi/out/wpa-macos/report.json .work/artifacts/wifi/wpa_supplicant-report.json
           shasum -a 256 .work/artifacts/wifi/unixnu-wpa_supplicant
       - name: Compile the complete standalone source-storage archive
-        if: (inputs.stage || 'prelink') == 'ufs-bridges'
+        if: inputs.stage == 'ufs-bridges'
         env:
           UNIXNU_XNU_ARCH: arm64e
           UNIXNU_IOS_VERSION: '27.0'
@@ -280,7 +276,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: tb710fu-${{ inputs.stage || 'prelink' }}-${{ github.run_id }}
+          name: tb710fu-${{ inputs.stage }}-${{ github.run_id }}
           path: .work/artifacts/
           if-no-files-found: warn
           include-hidden-files: false
