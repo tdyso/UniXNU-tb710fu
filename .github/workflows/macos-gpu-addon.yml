@@ -103,6 +103,18 @@ jobs:
           tar -czf build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz \
             -C build/tb710fu-native-metal-v2 NativeAdrenoMetal.bundle
 
+      - name: Dump patched NativeMetal source on failure
+        if: failure()
+        run: |
+          set -euo pipefail
+          F=.work/native-metal-v2-work/PadNativeMetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+          if [ -f "$F" ]; then
+            wc -l "$F"
+            grep -n "std::atomic<bool> _everPurgeable\|@interface NMV2Buffer\|@implementation NMV2Buffer\|@implementation NMV2Texture" "$F" | head -30 || true
+            sed -n '15440,15470p' "$F" || true
+            sed -n '11150,11205p' "$F" || true
+          fi
+
       - name: Step summary
         run: |
           set -euo pipefail
