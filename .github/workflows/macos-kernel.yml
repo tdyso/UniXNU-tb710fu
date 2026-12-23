@@ -70,11 +70,14 @@ jobs:
       - name: Install the official host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
-          fi
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_PREFIX/bin:$PATH"
+          brew install mtools dtc unifdef
+          command -v mcopy
+          command -v dtc
+          command -v llvm-objcopy
+          command -v unifdef || echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
