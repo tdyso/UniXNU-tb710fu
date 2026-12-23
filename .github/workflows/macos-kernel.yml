@@ -144,6 +144,14 @@ jobs:
             find "$tree/scripts" -type d -name __pycache__ -prune -exec rm -rf {} +
             shasum -a 256 "$tree/scripts/build-tb710fu-gop-display.py"
           done
+      - name: Pin the XnuPrelink kit to the dev revision
+        run: |
+          set -euo pipefail
+          git -C .work/UniXNU submodule update --init --depth 1 -- kits/XnuPrelink
+          git -C .work/UniXNU/kits/XnuPrelink fetch --depth 1 origin c9082c97af3e5445dbce5e1739d24dfa225c0042
+          git -C .work/UniXNU/kits/XnuPrelink checkout --detach FETCH_HEAD
+          printf '
+' >> .work/UniXNU/kits/XnuPrelink/README.md
       - name: Build and verify the native arm64e kernel
         env:
           GITHUB_TOKEN: ${{ github.token }}
