@@ -62,9 +62,13 @@ jobs:
       - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
         run: |
           set -euo pipefail
-          brew install llvm bison ninja
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_PREFIX/bin:$PATH"
+          brew install bison
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          command -v llvm-objcopy
+          command -v ninja
           python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           cargo +1.98.0 --version
