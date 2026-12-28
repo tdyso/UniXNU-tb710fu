@@ -152,6 +152,15 @@ Region gSpmiCnfg;
 Region gCoverPin;
 Region gFlashCh;
 int gFlashApid = -1;
+int gRtcApid = -1;
+char gRtcStatus[224] = "rtc: uninit";
+uint8_t gRtcCtrl = 0u;
+uint8_t gRtcOwner = 0xFFu;
+uint32_t gRtcAnchorRaw = 0u;
+uint64_t gRtcAnchorSec = 0u;
+uint64_t gRtcAnchorUsec = 0u;
+int gRtcAnchorValid = 0;
+struct sysctl_oid gRtcStatusOid;
 IOLock *gTorchLock = nullptr;
 Region gQupVote;
 IOLock *gQupVoteLock = nullptr;
@@ -165,6 +174,9 @@ struct tb710fu_spmi gSpmi;
 struct tb710fu_keys gKeys;
 struct tb710fu_key_filter gKeyFilter;
 struct tb710fu_input_options gOptions;
+
+bool rtc_read_counter(uint32_t *out);
+void rtc_update_anchor(void);
 
 enum HidDeviceKind {
     kHidTouch = 0,
@@ -2805,9 +2817,16 @@ void keys_loop(void)
     bool releasingWake = false;
     uint64_t holdUntilNs = 0;
 
+    static uint64_t nextRtcAnchorNs = 0u;
+
     while (!gStop) {
         uint8_t pressed = 0u;
         const uint64_t now = now_ns();
+
+        if (now >= nextRtcAnchorNs) {
+            nextRtcAnchorNs = now + 1000000000ull;
+            rtc_update_anchor();
+        }
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
             tb710fu_pen_dock_suspend(0);
@@ -3027,6 +3046,97 @@ void keys_loop(void)
     thread_terminate(current_thread());
 }
 
+/* PMK8550 RTC through the SPMI observer reader: 32-bit LE seconds at
+ * register 0x48 (PPID SID=0/PID=0x061, see Opd2515AuxProto.h). XNU's
+ * clock_wakeup_calendar_legacy() needs this UTC time at wake because the
+ * SoC generic counter stops during platform sleep. */
+bool rtc_read_counter(uint32_t *out)
+{
+    const int apid = __atomic_load_n(&gRtcApid, __ATOMIC_ACQUIRE);
+    if (!out || apid < 0 || !gSpmi.core) {
+        snprintf(gRtcStatus, sizeof(gRtcStatus), "rtc: apid=%d unavailable", apid);
+        return false;
+    }
+    uint32_t first = 0u;
+    uint32_t lastLe = 0u, lastBe = 0u;
+    int lastRc = 0;
+    bool haveFirst = false;
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        uint8_t b[4] = {0u, 0u, 0u, 0u};
+        int rc = 0;
+        for (unsigned i = 0u; i < 4u; ++i) {
+            rc = tb710fu_spmi_read8(&gSpmi, apid, (uint8_t)(0x48u + i), &b[i]);
+            if (rc != 0) break;
+        }
+        lastRc = rc;
+        if (rc == 0) {
+            lastLe = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                     ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+            lastBe = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                     ((uint32_t)b[2] << 8) | ((uint32_t)b[3]);
+            if (haveFirst) {
+                if (lastLe == first || lastLe == first + 1u) {
+                    *out = lastLe;
+                    return true;
+                }
+            } else {
+                first = lastLe;
+                haveFirst = true;
+            }
+        }
+        IOSleep(1);
+    }
+    snprintf(gRtcStatus, sizeof(gRtcStatus),
+             "rtc: apid=%d owner=%u ctrl=0x%02x raw=%u be=%u rc=%d attempts=%u result=read_fail",
+             apid, (unsigned)gRtcOwner, (unsigned)gRtcCtrl, (unsigned)lastLe, (unsigned)lastBe,
+             lastRc, 4u);
+    return false;
+}
+
+void rtc_update_anchor(void)
+{
+    uint32_t raw = 0u;
+    if (!rtc_read_counter(&raw)) return;
+    clock_sec_t sec = 0;
+    clock_usec_t usec = 0u;
+    clock_get_calendar_microtime(&sec, &usec);
+    if (sec < 1704067200 || sec > 2524608000) {
+        snprintf(gRtcStatus, sizeof(gRtcStatus),
+                 "rtc: apid=%d raw=%u wall=%llu result=waiting_clock",
+                 __atomic_load_n(&gRtcApid, __ATOMIC_ACQUIRE), (unsigned)raw,
+                 (unsigned long long)sec);
+        return;
+    }
+    __atomic_store_n(&gRtcAnchorRaw, raw, __ATOMIC_RELAXED);
+    __atomic_store_n(&gRtcAnchorSec, (uint64_t)sec, __ATOMIC_RELAXED);
+    __atomic_store_n(&gRtcAnchorUsec, (uint64_t)usec, __ATOMIC_RELAXED);
+    __atomic_store_n(&gRtcAnchorValid, 1, __ATOMIC_RELEASE);
+    snprintf(gRtcStatus, sizeof(gRtcStatus),
+             "rtc: apid=%d owner=%u ctrl=0x%02x raw=%u anchor_raw=%u anchor_wall=%llu result=anchor_ok",
+             __atomic_load_n(&gRtcApid, __ATOMIC_ACQUIRE), (unsigned)gRtcOwner,
+             (unsigned)gRtcCtrl, (unsigned)raw, (unsigned)raw, (unsigned long long)sec);
+}
+
+int rtcStatusControl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    return SYSCTL_OUT(req, gRtcStatus, (int)strlen(gRtcStatus) + 1);
+}
+
+void registerRtcStatusSysctl(void)
+{
+    auto &oid = gRtcStatusOid;
+    if (oid.oid_name != nullptr) return;
+    oid.oid_parent = &sysctl__kern_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = "tb710fu_rtc_status";
+    oid.oid_handler = rtcStatusControl;
+    oid.oid_fmt = "A";
+    oid.oid_descr = "TB710FU PMK8550 RTC read status for XNU wake clock";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+}
+
 void keys_start(void)
 {
     if (!map_region(TB710FU_SPMI_CORE_BASE, TB710FU_SPMI_CORE_BYTES, gSpmiCore) ||
@@ -3053,6 +3163,25 @@ void keys_start(void)
         }
     }
     TB710FU_LOG("keys: PON apid=%d PM8550-GPIO6 apid=%d\n", gKeys.pon_apid, gKeys.gpio_apid);
+
+    /* PMK8550 RTC: publish its 1 Hz wall time to XNU's PEGetUTCTimeOfDay. */
+    {
+        int rApid = -1;
+        const uint32_t rtcPpid = (TB710FU_PMIC_SID_PMK8550 << 8) | 0x061u;
+        if (tb710fu_spmi_find_apid(&gSpmi, rtcPpid, &rApid) == 0 && rApid >= 0) {
+            __atomic_store_n(&gRtcApid, rApid, __ATOMIC_RELEASE);
+            gRtcOwner = (uint8_t)(rd32(gSpmiCnfg, TB710FU_SPMI_CNFG_OWNER + 4u * (uint32_t)rApid) & 7u);
+            if (tb710fu_spmi_read8(&gSpmi, rApid, 0x46u, &gRtcCtrl) != 0) gRtcCtrl = 0u;
+            uint32_t rsec = 0u;
+            const bool ok = rtc_read_counter(&rsec);
+            TB710FU_LOG("rtc: PMK8550 apid=%d ctrl=0x%02x read=%s raw=%u\n", rApid,
+                        (unsigned)gRtcCtrl, ok ? "ok" : "fail", (unsigned)rsec);
+        } else {
+            snprintf(gRtcStatus, sizeof(gRtcStatus), "rtc: PMK8550 APID 0x%03x not found", rtcPpid);
+            TB710FU_LOG("rtc: PMK8550 RTC APID not found\n");
+        }
+        registerRtcStatusSysctl();
+    }
 
     /* Flip-cover Hall sensor: TLMM GPIO66 (ACTIVE_LOW | PULL_UP) */
     if (map_region(TB710FU_TLMM_BASE + (uint64_t)TB710FU_GPIO_COVER_HALL * TB710FU_TLMM_GPIO_STRIDE,
@@ -3495,6 +3624,41 @@ void keys_start(void)
 }
 
 } /* namespace */
+
+extern "C" int tb710fu_rtc_get_utctime(uint64_t *sec, uint32_t *usec)
+{
+    uint32_t raw = 0u;
+    if (!sec || !usec || !rtc_read_counter(&raw)) return 0;
+    if (__atomic_load_n(&gRtcAnchorValid, __ATOMIC_ACQUIRE) == 0) {
+        snprintf(gRtcStatus, sizeof(gRtcStatus),
+                 "rtc: raw=%u result=no_anchor", (unsigned)raw);
+        return 0;
+    }
+    const uint32_t anchorRaw = __atomic_load_n(&gRtcAnchorRaw, __ATOMIC_RELAXED);
+    const uint64_t anchorSec = __atomic_load_n(&gRtcAnchorSec, __ATOMIC_RELAXED);
+    const uint32_t anchorUsec = (uint32_t)__atomic_load_n(&gRtcAnchorUsec, __ATOMIC_RELAXED);
+    const uint32_t delta = raw - anchorRaw;
+    if (delta > 30u * 86400u) {
+        snprintf(gRtcStatus, sizeof(gRtcStatus),
+                 "rtc: raw=%u anchor_raw=%u delta=%u result=delta_range",
+                 (unsigned)raw, (unsigned)anchorRaw, (unsigned)delta);
+        return 0;
+    }
+    const uint64_t wall = anchorSec + (uint64_t)delta;
+    if (wall < 1704067200ull || wall > 2524608000ull) {
+        snprintf(gRtcStatus, sizeof(gRtcStatus),
+                 "rtc: raw=%u anchor_raw=%u delta=%u wall=%llu result=wall_range",
+                 (unsigned)raw, (unsigned)anchorRaw, (unsigned)delta, (unsigned long long)wall);
+        return 0;
+    }
+    snprintf(gRtcStatus, sizeof(gRtcStatus),
+             "rtc: raw=%u anchor_raw=%u anchor_wall=%llu delta=%u utc=%llu result=ok",
+             (unsigned)raw, (unsigned)anchorRaw, (unsigned long long)anchorSec,
+             (unsigned)delta, (unsigned long long)wall);
+    *sec = wall;
+    *usec = anchorUsec;
+    return 1;
+}
 
 extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value)
 {
