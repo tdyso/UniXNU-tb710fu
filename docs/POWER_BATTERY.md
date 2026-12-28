@@ -55,3 +55,37 @@ TB710FU has no direct AP-side fuel-gauge or charger ADC node; battery and USB-C 
   python3 scripts/check-tb710fu-power-host.py
   ```
 - **Limits**: When `adsp=2` or firmware is absent, `Tb710fuBattery` refuses to invent percentages (`native_battery_stats[0]` records `-1`/`-2`).
+
+## 5. Sleep Forensics
+
+[`tools/tb710fu-sleep-forensics.py`](../tools/tb710fu-sleep-forensics.py) summarizes sleep sessions, dark/maintenance wakes, wake reasons, battery-only sleep drain and current sleep-blocking assertions from `pmset` and the TB710FU energy-mode sysctls:
+
+```sh
+python3 tools/tb710fu-sleep-forensics.py              # live on the tablet
+python3 tools/tb710fu-sleep-forensics.py --json       # machine-readable
+python3 tools/tb710fu-sleep-forensics.py \
+  --log pmset.log --assertions assertions.txt         # offline analysis
+```
+
+Use it before and after sleep/power changes to compare battery-only drain per hour, unexpected short sleeps and wake sources without changing the running kernel.
+
+### Wake clock catch-up (RTC anchor)
+
+On TB710FU, XNU's legacy wake path calls `PEGetUTCTimeOfDay()` to compute how
+long the platform slept. There is no `IORTC` provider, so without a board hook
+the UTC time is 0 and wall time/pmset lose the whole sleep interval. The PMK8550
+RTC counter at `0x48..0x4B` is a free-running counter rather than an epoch
+timestamp on this board, so `Tb710fuInput` records an awake anchor
+`(RTC counter, calendar wall time)` and `PEGetUTCTimeOfDay()` returns
+`anchor_wall + (RTC_now - anchor_raw)` at wake. Inspect it with:
+
+```sh
+sysctl kern.tb710fu_rtc_status
+# rtc: apid=51 owner=4 ctrl=0x80 raw=... anchor_raw=... anchor_wall=... result=anchor_ok
+```
+
+The XNU side is `patches/xnu/platform/0052-tb710fu-rtc-utc-provider.patch`; the
+input driver keeps the anchor refreshed while awake via
+`clock_get_calendar_microtime()`, so NTP corrections flow into the next wake.
+After a 158-second platform sleep on hardware, `pmset` reported 158 seconds and
+the tablet and host Unix time matched exactly.
