@@ -47,6 +47,12 @@ namespace {
 int gPowerMode = TbPower::Balanced;
 uint64_t gInteractionStart = 0;
 struct sysctl_oid gPowerModeOid;
+uint32_t gSleeping = 0;
+int gSleepSavedDdr = -1;
+int gSleepSavedL3 = -1;
+int gSleepDdrRc = -1;
+char gSleepCpuReport[160] = "cpu_sleep: init";
+struct sysctl_oid gSleepCpuOid;
 
 int powerModeControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     int mode = tb710fu_power_mode();
@@ -66,6 +72,25 @@ void registerPowerMode() {
     oid.oid_handler = powerModeControl;
     oid.oid_fmt = "I";
     oid.oid_descr = "SM8650 energy mode: 0 automatic, 1 low, 2 high";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+}
+
+int sleepCpuSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s", gSleepCpuReport);
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+}
+
+void registerSleepCpuReport() {
+    auto &oid = gSleepCpuOid;
+    oid.oid_parent = &sysctl__kern_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = "tb710fu_sleep_cpu";
+    oid.oid_handler = sleepCpuSysctl;
+    oid.oid_fmt = "A";
+    oid.oid_descr = "TB710FU CPU/DDR vote state across system sleep";
     oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oid);
 }
@@ -920,6 +945,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t peerMaxAge = 0;
     nanoseconds_to_absolutetime(128000000ull, &peerMaxAge);
     registerPowerMode();
+    registerSleepCpuReport();
     registerPerfControl();
     bool advertised = false;
     uint64_t lastIdle[kCpus] = {};
@@ -988,6 +1014,7 @@ void governorThread(void *, wait_result_t) {
                                     : (fastPoll ? 6u : policy.idleCpuMs);
         tb710fu_governor_wait(waitMs, lastT);
         const bool screenOff = tb710fu_backlight_is_off();
+        const bool sleeping = __atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE) != 0u;
         __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
@@ -1259,7 +1286,7 @@ void governorThread(void *, wait_result_t) {
                     }
                 }
                 if (screenOff) {
-                    const unsigned offL3 = (gL3Levels.count - 1) / 4u;
+                    const unsigned offL3 = sleeping ? 0u : (gL3Levels.count - 1) / 4u;
                     if (wantL3 > offL3) wantL3 = offL3;
                 }
                 if ((mode != TbPower::Performance || !hotGaming) && thermalTaperPm >= 750u) {
@@ -1348,7 +1375,8 @@ void governorThread(void *, wait_result_t) {
                     }
                 }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
-                if (screenOff && wantDdr > 2u) wantDdr = 2u;
+                if (sleeping) wantDdr = 0u;
+                else if (screenOff && wantDdr > 2u) wantDdr = 2u;
                 if ((mode != TbPower::Performance || !hotGaming) && thermalTaperPm >= 875u && wantDdr > 8u) {
                     wantDdr = 8u;
                 }
@@ -1376,6 +1404,46 @@ void governorThread(void *, wait_result_t) {
 
 extern "C" int tb710fu_power_mode(void) {
     return __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
+}
+
+extern "C" void tb710fu_cpu_sleep_prepare(void) {
+    if (__atomic_exchange_n(&gSleeping, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    if (!gLock) {
+        __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    const int savedL3 = (gL3.va && gL3Levels.count && gL3.voted >= 0) ? gL3.voted : -1;
+    if (savedL3 > 0) {
+        IOLockLock(gLock);
+        setL3Level(0);
+        IOLockUnlock(gLock);
+    }
+    const int savedDdr = gDdr.ready ? static_cast<int>(gDdr.curLevel) : -1;
+    bool ok = false;
+    if (gDdr.ready) ok = sendCpuDdrVote(0u);
+    gSleepSavedL3 = savedL3;
+    gSleepSavedDdr = savedDdr;
+    gSleepDdrRc = ok ? 0 : -1;
+    snprintf(gSleepCpuReport, sizeof(gSleepCpuReport),
+             "cpu_sleep: prepare ddr=%d->0 ok=%u l3=%d->0", savedDdr, ok ? 1u : 0u, savedL3);
+}
+
+extern "C" void tb710fu_cpu_sleep_resume(void) {
+    if (__atomic_exchange_n(&gSleeping, 0u, __ATOMIC_ACQ_REL) == 0u) return;
+    bool ddrOk = false;
+    if (gDdr.ready && gSleepSavedDdr >= 0)
+        ddrOk = sendCpuDdrVote(static_cast<unsigned>(gSleepSavedDdr));
+    bool l3Ok = false;
+    if (gLock && gL3.va && gL3Levels.count && gSleepSavedL3 >= 0) {
+        IOLockLock(gLock);
+        setL3Level(static_cast<unsigned>(gSleepSavedL3));
+        IOLockUnlock(gLock);
+        l3Ok = true;
+    }
+    snprintf(gSleepCpuReport, sizeof(gSleepCpuReport),
+             "cpu_sleep: resume ddr=%d restore=%u l3=%d restore=%u",
+             gSleepSavedDdr, ddrOk ? 1u : 0u, gSleepSavedL3, l3Ok ? 1u : 0u);
+    tb710fu_interaction_started(mach_absolute_time());
 }
 
 // The touch and display workloops only signal the governor threads. Never

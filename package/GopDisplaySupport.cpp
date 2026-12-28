@@ -625,6 +625,16 @@ int ubwcCtrlSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     return 0;
 }
 
+char gSleepSuspendReport[192] = "suspend: init";
+char gSleepScanoutReport[192] = "resume: init";
+
+int sleepScanoutSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    char buf[400];
+    snprintf(buf, sizeof(buf), "%s | %s", gSleepSuspendReport, gSleepScanoutReport);
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+}
+
 /* Static linker-set registration avoids runtime sysctl_register_oid() writes
  * into the write-protected sysctl__hw_children node on XNU 26C5035r (which
  * panicked in pl322b with ESR 0x9600004f on far=sysctl__hw_children). */
@@ -637,6 +647,11 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_ctrl,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     nullptr, 0, ubwcCtrlSysctl, "IU",
     "SM8650 DPU SSPP_UBWC_STATIC_CTRL register value");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_scanout,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 0, sleepScanoutSysctl, "A",
+    "DPU INTF scanout stop/start state across system sleep");
 }  // namespace
 
 extern "C" void tb710fu_dpu_ubwc_init(void)
@@ -1858,6 +1873,125 @@ uint32_t scanoutWord(volatile uint32_t *base, uint32_t offset)
 {
     return base[offset / 4u];
 }
+
+/* SM8650 DPU INTF timing-engine stop/start, following Linux dpu_hw_intf.c and
+ * UniXNU OnePlus SM8750 SleepScanout.h. Clearing INTF_TE bit 0 stops the
+ * interface timing engine; INTF_STATUS bit 0 clears when the engine is idle
+ * and the frame counter stops advancing. This lets the DPU stop fetching the
+ * framebuffer for the whole system sleep instead of keeping DDR and DSI active. */
+constexpr uint32_t kIntfBlockBase[2] = {0x35000u, 0x36000u};
+constexpr uint32_t kIntfTeOffset = 0x000u;
+constexpr uint32_t kIntfStatusOffset = 0x26cu;
+constexpr uint32_t kSleepScanoutPollMs = 40u;
+constexpr uint32_t kSleepScanoutConfirmUs = 25000u;
+
+volatile uint32_t gSleepScanoutStoppedMask;
+volatile uint32_t gSleepScanoutOrigTe[2];
+
+bool sleepStopScanout()
+{
+    volatile uint32_t *ctl = scanoutCtl();
+    if (!ctl) {
+        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport), "stop no-window");
+        return false;
+    }
+    const uint32_t te0 = scanoutWord(ctl, kIntfBlockBase[0] + kIntfTeOffset);
+    const uint32_t te1 = scanoutWord(ctl, kIntfBlockBase[1] + kIntfTeOffset);
+    const uint32_t st0 = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
+    const uint32_t st1 = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
+    __atomic_store_n(&gSleepScanoutStoppedMask, 0u, __ATOMIC_RELEASE);
+    if (st0 == 0xffffffffu || st1 == 0xffffffffu) {
+        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+                 "stop bus-dead te=%08x/%08x st=%08x/%08x", te0, te1, st0, st1);
+        return false;
+    }
+    const uint32_t mask = (te0 & 1u) | ((te1 & 1u) << 1);
+    __atomic_store_n(&gSleepScanoutOrigTe[0], te0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSleepScanoutOrigTe[1], te1, __ATOMIC_RELEASE);
+    if (!mask) {
+        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+                 "stop already-stopped te=%08x/%08x st=%08x/%08x", te0, te1, st0, st1);
+        return true;
+    }
+    if (mask & 1u) ctl[(kIntfBlockBase[0] + kIntfTeOffset) / 4u] = te0 & ~1u;
+    if (mask & 2u) ctl[(kIntfBlockBase[1] + kIntfTeOffset) / 4u] = te1 & ~1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned ms = 0; ms < kSleepScanoutPollMs; ++ms) {
+        const uint32_t s0 = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
+        const uint32_t s1 = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
+        if ((!(mask & 1u) || !(s0 & 1u)) && (!(mask & 2u) || !(s1 & 1u))) break;
+        IODelay(1000);
+    }
+    const uint32_t f0a = scanoutWord(ctl, kIntfFrameCounter[0]);
+    const uint32_t f1a = scanoutWord(ctl, kIntfFrameCounter[1]);
+    IODelay(kSleepScanoutConfirmUs);
+    const uint32_t s0b = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
+    const uint32_t s1b = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
+    const uint32_t f0b = scanoutWord(ctl, kIntfFrameCounter[0]);
+    const uint32_t f1b = scanoutWord(ctl, kIntfFrameCounter[1]);
+    const bool still = ((mask & 1u) && ((s0b & 1u) || f0a != f0b)) ||
+                       ((mask & 2u) && ((s1b & 1u) || f1a != f1b));
+    if (still) {
+        if (mask & 1u) ctl[(kIntfBlockBase[0] + kIntfTeOffset) / 4u] = te0;
+        if (mask & 2u) ctl[(kIntfBlockBase[1] + kIntfTeOffset) / 4u] = te1;
+        __asm__ volatile("dsb sy" ::: "memory");
+        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+                 "stop FAILED mask=%u te=%08x/%08x st=%08x/%08x df=%u/%u",
+                 mask, te0, te1, s0b, s1b, f0b - f0a, f1b - f1a);
+        return false;
+    }
+    __atomic_store_n(&gSleepScanoutStoppedMask, mask, __ATOMIC_RELEASE);
+    snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+             "stopped mask=%u te=%08x/%08x st=%08x/%08x f=%u/%u",
+             mask, te0, te1, s0b, s1b, f0a, f1a);
+    return true;
+}
+
+bool sleepStartScanout()
+{
+    const uint32_t mask = __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE);
+    if (!mask) return true;
+    volatile uint32_t *ctl = scanoutCtl();
+    if (!ctl) {
+        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport), "resume no-window mask=%u", mask);
+        return false;
+    }
+    const uint32_t te0 = __atomic_load_n(&gSleepScanoutOrigTe[0], __ATOMIC_ACQUIRE);
+    const uint32_t te1 = __atomic_load_n(&gSleepScanoutOrigTe[1], __ATOMIC_ACQUIRE);
+    bool running = false;
+    uint32_t s0b = 0, s1b = 0, f0a = 0, f1a = 0, f0b = 0, f1b = 0;
+    for (unsigned attempt = 0; attempt < 3u && !running; ++attempt) {
+        if (mask & 1u) ctl[(kIntfBlockBase[0] + kIntfTeOffset) / 4u] = te0;
+        if (mask & 2u) ctl[(kIntfBlockBase[1] + kIntfTeOffset) / 4u] = te1;
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (unsigned ms = 0; ms < kSleepScanoutPollMs; ++ms) {
+            const uint32_t s0 = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
+            const uint32_t s1 = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
+            if ((!(mask & 1u) || (s0 & 1u)) && (!(mask & 2u) || (s1 & 1u))) break;
+            IODelay(1000);
+        }
+        f0a = scanoutWord(ctl, kIntfFrameCounter[0]);
+        f1a = scanoutWord(ctl, kIntfFrameCounter[1]);
+        IODelay(kSleepScanoutConfirmUs);
+        s0b = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
+        s1b = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
+        f0b = scanoutWord(ctl, kIntfFrameCounter[0]);
+        f1b = scanoutWord(ctl, kIntfFrameCounter[1]);
+        running = (!(mask & 1u) || ((s0b & 1u) && f0b != f0a)) &&
+                  (!(mask & 2u) || ((s1b & 1u) && f1b != f1a));
+    }
+    if (!running) {
+        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+                 "resume FAILED mask=%u te=%08x/%08x st=%08x/%08x df=%u/%u",
+                 mask, te0, te1, s0b, s1b, f0b - f0a, f1b - f1a);
+        return false;
+    }
+    __atomic_store_n(&gSleepScanoutStoppedMask, 0u, __ATOMIC_RELEASE);
+    snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+             "resumed mask=%u te=%08x/%08x st=%08x/%08x f=%u/%u",
+             mask, te0, te1, s0b, s1b, f0b, f1b);
+    return true;
+}
 } // namespace
 
 extern "C" bool native_legacy_prepare_scanout(void)
@@ -2198,7 +2332,7 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
     __asm__ volatile("dsb sy" ::: "memory");
 
     volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(buf);
-    w[0] = 0xc0050000u | static_cast<uint32_t>(cmd);
+    w[0] = 0x80050000u | static_cast<uint32_t>(cmd);
     __asm__ volatile("dsb sy" ::: "memory");
 
     dsi1[0x0110u / 4u] = 3u;
@@ -2246,16 +2380,34 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
 {
     if (__atomic_exchange_n(&gSleepPanelOff, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     tb710fu_vblank_switch_quiet(true);
-    const unsigned rc = dsiSendShortDcsPair(0x28u);
-    printf("TB710FU GopDisplay: sleep dcs28 rc=%u\n", rc);
+    unsigned rc = 0;
+    for (unsigned attempt = 0; attempt < 3u && rc != 1u; ++attempt) {
+        rc = dsiSendShortDcsPair(0x28u);
+        if (rc != 1u) IOSleep(2);
+    }
+    const bool stopped = sleepStopScanout();
+    char detail[160];
+    snprintf(detail, sizeof(detail), "%s", gSleepScanoutReport);
+    snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport),
+             "suspend dcs28_rc=%u scanout=%u %s", rc, stopped ? 1u : 0u, detail);
+    printf("TB710FU GopDisplay: sleep dcs28 rc=%u scanout=%u (%s)\n", rc, stopped ? 1u : 0u, detail);
 }
 
 extern "C" void tb710fu_gop_sleep_resume(void)
 {
     if (__atomic_exchange_n(&gSleepPanelOff, 0u, __ATOMIC_ACQ_REL) == 0u) return;
-    const unsigned rc = dsiSendShortDcsPair(0x29u);
+    const bool started = sleepStartScanout();
+    unsigned rc = 0;
+    for (unsigned attempt = 0; attempt < 3u && rc != 1u; ++attempt) {
+        rc = dsiSendShortDcsPair(0x29u);
+        if (rc != 1u) IOSleep(2);
+    }
     tb710fu_vblank_switch_quiet(false);
-    printf("TB710FU GopDisplay: resume dcs29 rc=%u\n", rc);
+    char detail[160];
+    snprintf(detail, sizeof(detail), "%s", gSleepScanoutReport);
+    snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+             "resume dcs29_rc=%u scanout=%u %s", rc, started ? 1u : 0u, detail);
+    printf("TB710FU GopDisplay: resume dcs29 rc=%u scanout=%u (%s)\n", rc, started ? 1u : 0u, detail);
 }
 
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
