@@ -54,8 +54,6 @@ extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_resume(void) __attribute__((weak_import));
-extern "C" void tb710fu_a750_sleep_prepare(void) __attribute__((weak_import));
-extern "C" void tb710fu_a750_sleep_resume(void) __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
@@ -2703,7 +2701,6 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         (void)tb710fu_backlight_power(false);
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
-        if (tb710fu_a750_sleep_prepare) tb710fu_a750_sleep_prepare();
         if (tb710fu_cpu_sleep_prepare) tb710fu_cpu_sleep_prepare();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
@@ -2713,7 +2710,6 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
-        if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
@@ -2723,7 +2719,6 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
-        if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
@@ -2842,8 +2837,7 @@ void keys_loop(void)
             tb710fu_pen_dock_suspend(0);
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
             if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
-        if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
-        if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+            if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
             wakePromoteRetryNs = 0u;
             wakePromoteReason = nullptr;

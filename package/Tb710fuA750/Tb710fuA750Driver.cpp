@@ -28,7 +28,6 @@
 #include "Tb710fuA750HfiSource.h"
 #include "Tb710fuA750ZapSource.h"
 #include "Tb710fuQualcommScm.h"
-#include <sys/sysctl.h>
 
 #include "AdrenoFirmware.h"
 #include "AdrenoPM4.h"
@@ -375,9 +374,6 @@ TbPower::CpuPeerThermal gDcvsPeerThermal = {};
 uint32_t gDcvsBcl = 0;
 uint32_t gDcvsForceLevel = 0;
 uint32_t gDcvsPendingCtrl = 0; // 1=acd0, 2=bcl0
-volatile uint32_t gGpuSleeping = 0;
-char gGpuSleepReport[160] = "gpu_sleep: init";
-struct sysctl_oid gGpuSleepOid;
 
 struct GpuLlccSliceState {
     uint32_t stage = 0;
@@ -1816,25 +1812,6 @@ bool sendDcvsVote(unsigned level)
     return true;
 }
 
-int gpuSleepSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[160];
-    snprintf(buf, sizeof(buf), "%s", gGpuSleepReport);
-    return sysctl_handle_string(oid, buf, sizeof(buf), req);
-}
-
-void registerGpuSleepReport() {
-    auto &oid = gGpuSleepOid;
-    oid.oid_parent = &sysctl__kern_children;
-    oid.oid_number = OID_AUTO;
-    oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
-    oid.oid_name = "tb710fu_sleep_gpu";
-    oid.oid_handler = gpuSleepSysctl;
-    oid.oid_fmt = "A";
-    oid.oid_descr = "TB710FU GPU HFI sleep vote state";
-    oid.oid_version = SYSCTL_OID_VERSION;
-    sysctl_register_oid(&oid);
-}
-
 extern "C" bool sheng_sched_has_active_gpu_render(void)
 {
     return __atomic_load_n(&gDcvsActiveRender, __ATOMIC_RELAXED) != 0u;
@@ -1891,10 +1868,6 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
-        if (__atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) != 0u) {
-            prevTime = mach_absolute_time();
-            continue;
-        }
         if (__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) != 0u) {
             prevTime = mach_absolute_time();
             continue;
@@ -2074,7 +2047,6 @@ void dcvsWorker(void *, wait_result_t)
             target = forced;
             idleSleepMs = 16u;
         }
-        if (__atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) != 0u) continue;
         if (target != level) {
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;
@@ -2192,34 +2164,6 @@ IOReturn stagePublishGraphics()
 
 } // namespace
 
-extern "C" void tb710fu_a750_sleep_prepare(void)
-{
-    if (__atomic_exchange_n(&gGpuSleeping, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-    if (!hfiHealthy()) {
-        snprintf(gGpuSleepReport, sizeof(gGpuSleepReport), "gpu_sleep: prepare no-hfi");
-        return;
-    }
-    const uint32_t vote[3] = {1u, 1u, 0u}; // lowest GPU OPP, GPU DDR bandwidth vote 0
-    uint32_t hdr = 0, err = 0;
-    const AdrenoHfiStatus st = hfiExchange(30u, vote, 3u, hdr, err);
-    const bool ok = st == AdrenoHfiSuccess && err == 0u;
-    if (ok) {
-        native_gpu_dcvs[1] = 1u;
-        native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1u;
-    }
-    snprintf(gGpuSleepReport, sizeof(gGpuSleepReport),
-             "gpu_sleep: prepare bw0=%u st=%u hdr=%08x err=%08x",
-             ok ? 1u : 0u, static_cast<unsigned>(st), hdr, err);
-}
-
-extern "C" void tb710fu_a750_sleep_resume(void)
-{
-    if (__atomic_exchange_n(&gGpuSleeping, 0u, __ATOMIC_ACQ_REL) == 0u) return;
-    const bool ok = hfiHealthy() && sendDcvsVote(1u);
-    snprintf(gGpuSleepReport, sizeof(gGpuSleepReport), "gpu_sleep: resume vote1=%u", ok ? 1u : 0u);
-    tb710fu_interaction_started(mach_absolute_time());
-}
-
 extern "C" void tb710fu_a750_prepare_firmware(void)
 {
     if (__atomic_exchange_n(&gPrepOnce, 1u, __ATOMIC_ACQ_REL)) return;
@@ -2242,7 +2186,6 @@ extern "C" void tb710fu_a750_start(void)
     if (__atomic_exchange_n(&gStartOnce, 1u, __ATOMIC_ACQ_REL)) return;
     if (gTargetStage == 0u) gTargetStage = parseRequestedStage();
     if (gTargetStage == 0u) return;
-    registerGpuSleepReport();
 
     printf("TB710FU A750: bringup begin target=%u fw=%s\n", gTargetStage, gRepFw);
     gReachedStage = 1u;
