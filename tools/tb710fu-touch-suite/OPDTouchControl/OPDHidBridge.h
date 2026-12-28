@@ -13,6 +13,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) uint32_t modeSeq;
 @property (nonatomic, readonly) BOOL hidConnected;
 @property (nonatomic, readonly) BOOL hasExternalHardwareKeyboard;
+@property (nonatomic, readonly) BOOL hasLockScreenTypingKeyboard;
+@property (nonatomic, copy, nullable) void (^onLockKeyboardCheck)(void);
 
 // Trackpad parameters synced 1:1 with macOS System Settings -> Trackpad
 @property (nonatomic, readonly) double trackingScale; // 0.0 .. 3.0 (com.apple.trackpad.scaling)

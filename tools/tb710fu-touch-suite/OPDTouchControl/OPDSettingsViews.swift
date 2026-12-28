@@ -147,6 +147,27 @@ struct OPDKeyboardSettingsView: View {
                 }
             }
 
+            Section("macOS 无障碍键盘") {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Keyboard") {
+                        Link("打开当前用户的键盘设置…", destination: url)
+                    }
+                    Text("在「无障碍」→「键盘」中可为当前用户开启「无障碍键盘」。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension") {
+                        Link("打开登录窗口设置（所有用户）…", destination: url)
+                    }
+                    Text("在「锁屏」→「无障碍选项」中开启「无障碍键盘」会影响所有用户的登录窗口，可能需要管理员授权。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text("登录后的锁屏与登录窗口不同。点按以上链接只会打开系统设置，无法保证锁屏时键盘自动弹出。")
+                    .foregroundStyle(.secondary)
+            }
+
             Section("外观与形态") {
                 Picker("键盘外观", selection: $kbd.themeMode) {
                     ForEach(OPDKeyboardThemeMode.allCases, id: \.rawValue) { tm in
@@ -339,6 +360,8 @@ struct OPDPowerSystemSettingsView: View {
                 Toggle("手写笔", isOn: Binding(get: { telemetry.pen }, set: { telemetry.setAccessory("pen", $0) }))
                 Toggle("电池防休眠", isOn: Binding(get: { !telemetry.hallEnable }, set: { telemetry.setHallEnable(!$0) }))
             }
+
+            LenovoPenPairingView(enabled: telemetry.pen)
 
             Section("菜单栏状态指示") {
                 Toggle("菜单栏显示精简功耗与温度", isOn: $telemetry.showMenuBarMetrics)

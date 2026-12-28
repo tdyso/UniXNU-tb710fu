@@ -73,6 +73,7 @@ static const QcomPdDomain kDomains[] = {
 };
 
 struct QrtrPkt {
+    uint32_t epoch;
     uint32_t len;
     uint8_t  data[1200];
 };
@@ -102,7 +103,10 @@ struct SensorsState {
     Tb710fuPowerLink *qrtrLink = nullptr;
     QcomQrtr qrtr{};
     volatile uint32_t qrtrEvents = 0;
-    volatile uint32_t qrtrLinkUp = 0;
+    volatile uint32_t qrtrEpoch = 0; // odd while up, even while down
+    uint32_t qrtrWorkerEpoch = 0;
+    bool qrtrHelloTried = false;
+    uint64_t qrtrLastHelloMs = 0;
     volatile uint32_t qrtrRingHead = 0;
     volatile uint32_t qrtrRingTail = 0;
     uint32_t qrtrDropped = 0;
@@ -126,7 +130,9 @@ struct SensorsState {
     bool     accelSuidFound = false;
     SscSuid  accelSuid{};
     bool     accelSubSent = false;
+    bool     accelConfigTried = false;
     uint64_t accelLastReqMs = 0;
+    uint64_t accelLastSampleMs = 0;
     uint32_t accelEvents = 0;
     volatile int32_t accelMms2[3] = {0, 0, 0};
     volatile uint32_t accelValid = 0;
@@ -135,7 +141,9 @@ struct SensorsState {
     bool     gravSuidFound = false;
     SscSuid  gravSuid{};
     bool     gravSubSent = false;
+    bool     gravConfigTried = false;
     uint64_t gravLastReqMs = 0;
+    uint64_t gravLastSampleMs = 0;
     uint32_t gravEvents = 0;
     volatile int32_t gravMms2[3] = {0, 0, 0};
     volatile uint32_t gravValid = 0;
@@ -467,13 +475,19 @@ static void rpcWorker(void *, wait_result_t)
 // ---------------------------------------------------------------------------
 static void qrtrLinkState(void *, int up)
 {
-    __atomic_store_n(&gSens.qrtrLinkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+    // Both callbacks run on the same GLINK thread. Keep the edge even when
+    // a close and reopen are coalesced into a single SSC worker wakeup.
+    const uint32_t epoch = __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_RELAXED);
+    if ((epoch & 1u) != (up ? 1u : 0u))
+        __atomic_store_n(&gSens.qrtrEpoch, epoch + 1u, __ATOMIC_RELEASE);
     wakeVar(&gSens.qrtrEvents, kEvQrtrUp);
 }
 
 static void qrtrLinkReceive(void *, const uint8_t *data, uint32_t length)
 {
     if (!gSens.qrtrRing || !length || length > sizeof(gSens.qrtrRing[0].data)) return;
+    const uint32_t epoch = __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_RELAXED);
+    if (!(epoch & 1u)) return;
     const uint32_t head = __atomic_load_n(&gSens.qrtrRingHead, __ATOMIC_RELAXED);
     const uint32_t tail = __atomic_load_n(&gSens.qrtrRingTail, __ATOMIC_ACQUIRE);
     if (head - tail >= kQrtrRingSlots) {
@@ -481,6 +495,7 @@ static void qrtrLinkReceive(void *, const uint8_t *data, uint32_t length)
         return;
     }
     QrtrPkt &slot = gSens.qrtrRing[head % kQrtrRingSlots];
+    slot.epoch = epoch;
     memcpy(slot.data, data, length);
     slot.len = length;
     __atomic_store_n(&gSens.qrtrRingHead, head + 1u, __ATOMIC_RELEASE);
@@ -489,6 +504,14 @@ static void qrtrLinkReceive(void *, const uint8_t *data, uint32_t length)
 
 static int qrtrSendPacket(void *, const uint8_t *packet, uint32_t length)
 {
+    if (gSens.qrtrWorkerEpoch != __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE) ||
+        !(gSens.qrtrWorkerEpoch & 1u)) return -1;
+    // QRTR v1 emits the type at offset 4. Count both our initial HELLO
+    // and the router's automatic reply to a peer HELLO as attempts.
+    if (length >= QCOM_QRTR_HEADER && packet[4] == QCOM_QRTR_HELLO) {
+        gSens.qrtrHelloTried = true;
+        gSens.qrtrLastHelloMs = nowMs();
+    }
     return (gSens.qrtrLink && tb710fu_power_link_send(gSens.qrtrLink, packet, length) == 0) ? 0 : -1;
 }
 
@@ -506,23 +529,66 @@ static void onServlocReceive(void *, QcomQrtr *q, uint32_t port, uint32_t node, 
     }
 }
 
-static void sendSscRequest(const SscSuid *suid, uint32_t msgId, const uint8_t *payload, uint32_t payloadLen)
+static bool sendSscRequest(const SscSuid *suid, uint32_t msgId, const uint8_t *payload, uint32_t payloadLen)
 {
-    if (!gSens.snsUp) return;
+    if (!gSens.snsUp) return false;
     uint8_t reqPb[256];
     const uint32_t pbLen = ssc_build_request(reqPb, sizeof(reqPb), suid, msgId,
                                              SSC_DELIVERY_NO_WAKEUP, payload, payloadLen, -1);
-    if (!pbLen) return;
+    if (!pbLen) return false;
     uint8_t qmiBuf[320];
     const uint32_t qmiLen = ssc_build_qmi_request(qmiBuf, sizeof(qmiBuf), gSens.qmiTxn++, reqPb, pbLen, -1);
-    if (!qmiLen) return;
+    if (!qmiLen) return false;
     if (qcom_qrtr_send_data(&gSens.qrtr, kQrtrSscPort, gSens.snsNode, gSens.snsPort, qmiBuf, qmiLen) == 0) {
         gSens.qmiTx++;
         gSens.lastReqMs = nowMs();
+        return true;
+    }
+    return false;
+}
+
+// Only the SSC worker updates the subscription state. Readers use the
+// validity bits, never the lifetime event counters, to select a vector.
+static void invalidateMotionSamples(bool accel, bool gravity)
+{
+    if (accel) __atomic_store_n(&gSens.accelValid, 0u, __ATOMIC_RELEASE);
+    if (gravity) __atomic_store_n(&gSens.gravValid, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gSens.gravValid, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&gSens.orientationDeg, -1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gSens.accelValid, __ATOMIC_ACQUIRE))
+        updateOrientationFromVector(gSens.accelMms2[0], gSens.accelMms2[1]);
+}
+
+static void resetMotionSubscriptions(bool forgetSuids)
+{
+    gSens.accelSubSent = gSens.accelConfigTried = false;
+    gSens.gravSubSent = gSens.gravConfigTried = false;
+    invalidateMotionSamples(true, true);
+    if (forgetSuids) {
+        gSens.accelSuidSent = gSens.accelSuidFound = false;
+        gSens.gravSuidSent = gSens.gravSuidFound = false;
     }
 }
 
-static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
+static bool motionRetryDue(uint64_t now, uint64_t last)
+{
+    return now >= last && now - last >= 3000u;
+}
+
+static void requestMotionStream(const SscSuid &suid, uint32_t rate, uint64_t now,
+                                uint64_t &last, bool &tried, bool &sent, const volatile uint32_t &valid)
+{
+    if (tried && (__atomic_load_n(&valid, __ATOMIC_ACQUIRE) || !motionRetryDue(now, last))) return;
+    uint8_t cfg[16];
+    const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), rate);
+    // A rejected send must neither arm reception nor revoke a previous
+    // successful request whose first report may still be in flight.
+    if (n && sendSscRequest(&suid, SSC_MSG_SENSOR_CONFIG, cfg, n)) sent = true;
+    tried = true;
+    last = now;
+}
+
+static void onSscReceive(void *, QcomQrtr *q, uint32_t, uint32_t node, uint32_t from,
                          const uint8_t *data, uint32_t length)
 {
     SscQmi m{};
@@ -544,6 +610,11 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
         gSens.qmiRxInd++;
         SscEvents evs{};
         if (ssc_events_open(&evs, evMsg, evLen) != 0) return;
+        const int idx = qcom_qrtr_find_remote(q, SSC_QMI_SERVICE);
+        const bool motionSource = gSens.snsUp && !gSens.screenPaused &&
+            gSens.qrtrWorkerEpoch == __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE) && idx >= 0 &&
+            node == gSens.snsNode && from == gSens.snsPort &&
+            node == q->remote[idx].node && from == q->remote[idx].port;
         SscEvent ev{};
         while (ssc_events_next(&evs, &ev) == 1) {
             if (ssc_suid_equal(&evs.suid, &ssc_suid_lookup) && ev.msg_id == SSC_MSG_SUID_EVENT) {
@@ -555,13 +626,23 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                         printf("TB710FU Sensors: found ambient_light SUID %016llx:%016llx (count=%u)\n",
                                (unsigned long long)gSens.alsSuid.high,
                                (unsigned long long)gSens.alsSuid.low, se.count);
-                    } else if (strcmp(se.data_type, "accel") == 0) {
+                    } else if (motionSource && strcmp(se.data_type, "accel") == 0) {
+                        // Discovery requests register for changes. A new
+                        // default SUID needs its own configuration and data.
+                        if (gSens.accelSuidFound && !ssc_suid_equal(&gSens.accelSuid, &se.suid[0])) {
+                            gSens.accelSubSent = gSens.accelConfigTried = false;
+                            invalidateMotionSamples(true, false);
+                        }
                         gSens.accelSuid = se.suid[0];
                         gSens.accelSuidFound = true;
                         printf("TB710FU Sensors: found accel SUID %016llx:%016llx (count=%u)\n",
                                (unsigned long long)gSens.accelSuid.high,
                                (unsigned long long)gSens.accelSuid.low, se.count);
-                    } else if (strcmp(se.data_type, "gravity") == 0) {
+                    } else if (motionSource && strcmp(se.data_type, "gravity") == 0) {
+                        if (gSens.gravSuidFound && !ssc_suid_equal(&gSens.gravSuid, &se.suid[0])) {
+                            gSens.gravSubSent = gSens.gravConfigTried = false;
+                            invalidateMotionSamples(false, true);
+                        }
                         gSens.gravSuid = se.suid[0];
                         gSens.gravSuidFound = true;
                         printf("TB710FU Sensors: found gravity SUID %016llx:%016llx (count=%u)\n",
@@ -593,7 +674,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                         }
                     }
                 }
-            } else if (gSens.accelSuidFound && ssc_suid_equal(&evs.suid, &gSens.accelSuid) &&
+            } else if (motionSource && gSens.accelSubSent && gSens.accelSuidFound && ssc_suid_equal(&evs.suid, &gSens.accelSuid) &&
                        ev.msg_id == SSC_MSG_SENSOR_EVENT) {
                 SscSensorEvent se{};
                 int32_t x = 0, y = 0, z = 0;
@@ -601,6 +682,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                     floatBitsToMilli(se.data[0], &x) && floatBitsToMilli(se.data[1], &y) &&
                     floatBitsToMilli(se.data[2], &z)) {
                     gSens.accelEvents++;
+                    gSens.accelLastSampleMs = nowMs();
                     __atomic_store_n(&gSens.accelMms2[0], x, __ATOMIC_RELEASE);
                     __atomic_store_n(&gSens.accelMms2[1], y, __ATOMIC_RELEASE);
                     __atomic_store_n(&gSens.accelMms2[2], z, __ATOMIC_RELEASE);
@@ -613,7 +695,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                         gSens.accelHidPushes++;
                     }
                 }
-            } else if (gSens.gravSuidFound && ssc_suid_equal(&evs.suid, &gSens.gravSuid) &&
+            } else if (motionSource && gSens.gravSubSent && gSens.gravSuidFound && ssc_suid_equal(&evs.suid, &gSens.gravSuid) &&
                        ev.msg_id == SSC_MSG_SENSOR_EVENT) {
                 SscSensorEvent se{};
                 int32_t x = 0, y = 0, z = 0;
@@ -621,6 +703,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                     floatBitsToMilli(se.data[0], &x) && floatBitsToMilli(se.data[1], &y) &&
                     floatBitsToMilli(se.data[2], &z)) {
                     gSens.gravEvents++;
+                    gSens.gravLastSampleMs = nowMs();
                     __atomic_store_n(&gSens.gravMms2[0], x, __ATOMIC_RELEASE);
                     __atomic_store_n(&gSens.gravMms2[1], y, __ATOMIC_RELEASE);
                     __atomic_store_n(&gSens.gravMms2[2], z, __ATOMIC_RELEASE);
@@ -645,6 +728,71 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
     }
 }
 
+static void resetSscProvider()
+{
+    gSens.snsUp = false;
+    gSens.suidSent = gSens.suidFound = false;
+    gSens.subSent = gSens.subAcked = false;
+    resetMotionSubscriptions(true);
+    gSens.gyroSuidSent = gSens.gyroSuidFound = gSens.gyroSubSent = false;
+}
+
+static void updateSscProvider()
+{
+    const int idx = qcom_qrtr_find_remote(&gSens.qrtr, SSC_QMI_SERVICE);
+    if (idx < 0) {
+        if (gSens.snsUp) resetSscProvider();
+        return;
+    }
+    const auto &server = gSens.qrtr.remote[idx];
+    if (gSens.snsUp && gSens.snsNode == server.node && gSens.snsPort == server.port) return;
+    resetSscProvider();
+    gSens.snsUp = true;
+    gSens.snsNode = server.node;
+    gSens.snsPort = server.port;
+    printf("TB710FU Sensors: SNS_CLIENT_SVC (0x190) announced at %u:%u\n", server.node, server.port);
+}
+
+static void serviceSensorQrtr()
+{
+    auto &q = gSens.qrtr;
+    const uint32_t epoch = __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE);
+    if (gSens.qrtrWorkerEpoch != epoch) {
+        // Keep local services, client callbacks and lifetime counters.
+        gSens.qrtrWorkerEpoch = epoch;
+        gSens.qrtrHelloTried = false;
+        q.hello_sent = q.hello_received = 0;
+        q.remote_node = QCOM_QRTR_NODE_BROADCAST;
+        q.remote_count = 0;
+        q.resume_owed = 0;
+        resetSscProvider();
+    }
+
+    while (gSens.qrtrRing) {
+        const uint32_t tail = __atomic_load_n(&gSens.qrtrRingTail, __ATOMIC_RELAXED);
+        const uint32_t head = __atomic_load_n(&gSens.qrtrRingHead, __ATOMIC_ACQUIRE);
+        if (tail == head || epoch != __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE)) break;
+        const QrtrPkt &slot = gSens.qrtrRing[tail % kQrtrRingSlots];
+        if (slot.epoch == epoch) {
+            const uint32_t count = q.remote_count;
+            (void)qcom_qrtr_receive(&q, slot.data, slot.len);
+            // Observe a withdrawal even if the same node:port returns in this drain.
+            if (q.remote_count < count && gSens.snsUp) updateSscProvider();
+        }
+        __atomic_store_n(&gSens.qrtrRingTail, tail + 1u, __ATOMIC_RELEASE);
+    }
+    if (!(epoch & 1u) || epoch != __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE)) {
+        if (gSens.snsUp) resetSscProvider();
+        return;
+    }
+    // qcom_qrtr_start sets hello_sent only when the transport accepts the
+    // packet. Poll handles RESUME_TX only. Let a queued peer HELLO go first.
+    if (!q.hello_sent && (!gSens.qrtrHelloTried || motionRetryDue(nowMs(), gSens.qrtrLastHelloMs)))
+        qcom_qrtr_start(&q);
+    (void)qcom_qrtr_poll(&q);
+    updateSscProvider();
+}
+
 static void sscWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "tb710fu-als-ssc");
@@ -653,7 +801,6 @@ static void sscWorker(void *, wait_result_t)
                                 kQrtrLocatorPort, onServlocReceive, nullptr);
     (void)qcom_qrtr_add_client(&gSens.qrtr, kQrtrSscPort, onSscReceive, nullptr);
 
-    bool qrtrStarted = false;
     bool ramping = false;
 
     for (;;) {
@@ -664,65 +811,8 @@ static void sscWorker(void *, wait_result_t)
         const bool panelOff = tb710fu_backlight_is_off();
         (void)waitVar(&gSens.qrtrEvents, panelOff ? 1000u : (ramping ? 100u : 250u));
 
-        const bool linkUp = __atomic_load_n(&gSens.qrtrLinkUp, __ATOMIC_ACQUIRE) != 0;
-        if (linkUp && !qrtrStarted) {
-            qcom_qrtr_start(&gSens.qrtr);
-            qrtrStarted = true;
-        } else if (!linkUp && qrtrStarted) {
-            qrtrStarted = false;
-            gSens.snsUp = false;
-            gSens.suidSent = false;
-            gSens.suidFound = false;
-            gSens.subSent = false;
-            gSens.subAcked = false;
-            gSens.accelSuidSent = false;
-            gSens.accelSuidFound = false;
-            gSens.accelSubSent = false;
-            gSens.gravSuidSent = false;
-            gSens.gravSuidFound = false;
-            gSens.gravSubSent = false;
-            gSens.gyroSuidSent = false;
-            gSens.gyroSuidFound = false;
-            gSens.gyroSubSent = false;
-        }
-
-        // Drain incoming QRTR packets
-        while (gSens.qrtrRing) {
-            const uint32_t tail = __atomic_load_n(&gSens.qrtrRingTail, __ATOMIC_RELAXED);
-            const uint32_t head = __atomic_load_n(&gSens.qrtrRingHead, __ATOMIC_ACQUIRE);
-            if (tail == head) break;
-            const QrtrPkt &slot = gSens.qrtrRing[tail % kQrtrRingSlots];
-            (void)qcom_qrtr_receive(&gSens.qrtr, slot.data, slot.len);
-            __atomic_store_n(&gSens.qrtrRingTail, tail + 1u, __ATOMIC_RELEASE);
-        }
-        (void)qcom_qrtr_poll(&gSens.qrtr);
-
-        // Track QMI service 400 (SNS_CLIENT_SVC)
-        const int idx = qcom_qrtr_find_remote(&gSens.qrtr, SSC_QMI_SERVICE);
-        if (idx >= 0) {
-            const uint32_t node = gSens.qrtr.remote[idx].node;
-            const uint32_t port = gSens.qrtr.remote[idx].port;
-            if (!gSens.snsUp || gSens.snsNode != node || gSens.snsPort != port) {
-                gSens.snsUp = true;
-                gSens.snsNode = node;
-                gSens.snsPort = port;
-                gSens.suidSent = false;
-                gSens.suidFound = false;
-                gSens.subSent = false;
-                gSens.subAcked = false;
-                gSens.accelSuidSent = false;
-                gSens.accelSuidFound = false;
-                gSens.accelSubSent = false;
-                gSens.gravSuidSent = false;
-                gSens.gravSuidFound = false;
-                gSens.gravSubSent = false;
-                gSens.gyroSuidSent = false;
-                gSens.gyroSuidFound = false;
-                gSens.gyroSubSent = false;
-                printf("TB710FU Sensors: SNS_CLIENT_SVC (0x190) announced at %u:%u\n", node, port);
-            }
-        }
-
+        serviceSensorQrtr();
+        const bool motionOnline = gSens.snsUp;
         const uint64_t now = nowMs();
         const bool screenOffNow = tb710fu_backlight_is_off();
         if (gSens.snsUp) {
@@ -734,8 +824,7 @@ static void sscWorker(void *, wait_result_t)
                 if (gSens.gravSuidFound && gSens.gravSubSent) sendSscRequest(&gSens.gravSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
                 if (gSens.gyroSuidFound && gSens.gyroSubSent) sendSscRequest(&gSens.gyroSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
                 gSens.subSent = false;
-                gSens.accelSubSent = false;
-                gSens.gravSubSent = false;
+                resetMotionSubscriptions(false);
                 gSens.gyroSubSent = false;
                 gSens.screenPaused = true;
             } else if (!screenOffNow && gSens.screenPaused) {
@@ -761,8 +850,18 @@ static void sscWorker(void *, wait_result_t)
                 gSens.subSent = true;
             }
 
+            // A streaming sensor can go silent without a link or SUID change.
+            // Expire both before falling back so a stale vector never wins.
+            if (motionOnline) {
+                const bool accelStale = __atomic_load_n(&gSens.accelValid, __ATOMIC_ACQUIRE) &&
+                    motionRetryDue(now, gSens.accelLastSampleMs);
+                const bool gravStale = __atomic_load_n(&gSens.gravValid, __ATOMIC_ACQUIRE) &&
+                    motionRetryDue(now, gSens.gravLastSampleMs);
+                if (accelStale || gravStale) invalidateMotionSamples(accelStale, gravStale);
+            }
+
             // 2. Physical 3-axis Accelerometer ("accel", 20 Hz)
-            if (!gSens.accelSuidFound && (!gSens.accelSuidSent || now - gSens.accelLastReqMs >= 3000u)) {
+            if (motionOnline && !gSens.accelSuidFound && (!gSens.accelSuidSent || motionRetryDue(now, gSens.accelLastReqMs))) {
                 uint8_t suidReq[64];
                 const uint32_t n = ssc_build_suid_req(suidReq, sizeof(suidReq), "accel", 1, 1);
                 if (n) {
@@ -770,19 +869,13 @@ static void sscWorker(void *, wait_result_t)
                     gSens.accelSuidSent = true;
                     gSens.accelLastReqMs = now;
                 }
-            } else if (gSens.accelSuidFound &&
-                       (!gSens.accelSubSent || (gSens.accelEvents == 0u && now - gSens.accelLastReqMs >= 3000u))) {
-                uint8_t cfg[16];
-                const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kAccelRate20HzBits);
-                if (n) {
-                    sendSscRequest(&gSens.accelSuid, SSC_MSG_SENSOR_CONFIG, cfg, n);
-                    gSens.accelSubSent = true;
-                    gSens.accelLastReqMs = now;
-                }
+            } else if (motionOnline && gSens.accelSuidFound) {
+                requestMotionStream(gSens.accelSuid, kAccelRate20HzBits, now, gSens.accelLastReqMs,
+                                    gSens.accelConfigTried, gSens.accelSubSent, gSens.accelValid);
             }
 
             // 3. Fused Gravity Vector ("gravity", 10 Hz)
-            if (!gSens.gravSuidFound && (!gSens.gravSuidSent || now - gSens.gravLastReqMs >= 3000u)) {
+            if (motionOnline && !gSens.gravSuidFound && (!gSens.gravSuidSent || motionRetryDue(now, gSens.gravLastReqMs))) {
                 uint8_t suidReq[64];
                 const uint32_t n = ssc_build_suid_req(suidReq, sizeof(suidReq), "gravity", 1, 1);
                 if (n) {
@@ -790,15 +883,9 @@ static void sscWorker(void *, wait_result_t)
                     gSens.gravSuidSent = true;
                     gSens.gravLastReqMs = now;
                 }
-            } else if (gSens.gravSuidFound &&
-                       (!gSens.gravSubSent || (gSens.gravEvents == 0u && now - gSens.gravLastReqMs >= 3000u))) {
-                uint8_t cfg[16];
-                const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kGravRate10HzBits);
-                if (n) {
-                    sendSscRequest(&gSens.gravSuid, SSC_MSG_SENSOR_CONFIG, cfg, n);
-                    gSens.gravSubSent = true;
-                    gSens.gravLastReqMs = now;
-                }
+            } else if (motionOnline && gSens.gravSuidFound) {
+                requestMotionStream(gSens.gravSuid, kGravRate10HzBits, now, gSens.gravLastReqMs,
+                                    gSens.gravConfigTried, gSens.gravSubSent, gSens.gravValid);
             }
 
             // 4. Physical 3-axis Gyroscope ("gyro", 20 Hz; opt-in via tb710fu-gyro=1)
@@ -960,7 +1047,7 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
         st.stage, st.error, ssr_frame_name(st.frame), st.attaches, st.inits, st.release,
         st.calls, st.opens, st.missing, st.reads, st.refused,
         st.note[0] ? " first_miss=" : "", st.note,
-        unsigned(__atomic_load_n(&gSens.qrtrLinkUp, __ATOMIC_ACQUIRE)),
+        unsigned(__atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE) & 1u),
         unsigned(gSens.qrtr.hello_sent), unsigned(gSens.qrtr.hello_received), gSens.qrtr.remote_count,
         gSens.servlocReqs, gSens.servlocAns,
         unsigned(gSens.snsUp), gSens.snsNode, gSens.snsPort,

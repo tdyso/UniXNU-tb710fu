@@ -101,6 +101,16 @@ int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
                               unsigned width, unsigned height,
                               struct tb710fu_nvt_point *points, size_t capacity);
 
+#define TB710FU_NVT_WATCHDOG_FRAMES 10u
+
+/* Armed by a standby wake until the first valid point report, including idle. */
+struct tb710fu_nvt_resume {
+    int armed;
+    unsigned streak;
+};
+
+int tb710fu_nvt_resume_recovery(struct tb710fu_nvt_resume *resume, int count, uint8_t first);
+
 /* One SPI transaction. The driver gives this to GENI; the host tests provide
  * a model. `len` covers the whole transaction including the command byte. */
 struct tb710fu_nvt_bus {
@@ -158,12 +168,13 @@ int tb710fu_nvt_write_byte(struct tb710fu_nvt_chip *chip, uint32_t address, uint
 #define TB710FU_NVT_EVENT_RESET_COMP 0x60u
 #define TB710FU_NVT_EVENT_FWINFO     0x78u
 #define TB710FU_NVT_HOST_CMD_PEN     0x7Bu
+#define TB710FU_NVT_HOST_CMD_HAPTICS 0x7Cu
 #define TB710FU_NVT_HOST_CMD_FW_CRC  0xAEu
 #define TB710FU_NVT_PEN_OFFSET       65u
 #define TB710FU_NVT_PEN_LEN          14u
 #define TB710FU_NVT_PEN_MAX_X        32000u
 #define TB710FU_NVT_PEN_MAX_Y        20000u
-#define TB710FU_NVT_PEN_MAX_PRESSURE 4095u
+#define TB710FU_NVT_PEN_MAX_PRESSURE 8191u
 #define TB710FU_NVT_PEN_MAX_TILT     60
 #define TB710FU_NVT_RESET_STATE_INIT 0xA0u
 #define TB710FU_NVT_RESET_STATE_MAX  0xAFu
@@ -243,7 +254,20 @@ int tb710fu_nvt_core_process(struct tb710fu_nvt_core *core, const uint8_t *frame
                              int32_t panel_width, int32_t panel_height,
                              struct tb710fu_nvt_contact *out, int max);
 
+enum tb710fu_nvt_pen_kind {
+    TB710FU_NVT_PEN_UNKNOWN = 0,
+    TB710FU_NVT_PEN_IDENTITY,
+    TB710FU_NVT_PEN_ABSENT,
+    TB710FU_NVT_PEN_OUT_OF_RANGE,
+    TB710FU_NVT_PEN_HOVER,
+    TB710FU_NVT_PEN_CONTACT,
+    TB710FU_NVT_PEN_DETECTED,
+    TB710FU_NVT_PEN_ENTERED,
+    TB710FU_NVT_PEN_KIND_COUNT
+};
+
 struct tb710fu_nvt_pen {
+    enum tb710fu_nvt_pen_kind kind;
     uint8_t format_id;
     uint8_t btn1;
     uint8_t btn2;
@@ -257,6 +281,11 @@ struct tb710fu_nvt_pen {
 };
 
 int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable);
+int tb710fu_nvt_set_pen_pairing(struct tb710fu_nvt_chip *chip, int searching);
+/* NT36532 DPR notifications occupy the point header, not the pen trailer. */
+int tb710fu_nvt_pen_notification(const uint8_t *report, size_t bytes);
+/* On a complete packet, kind distinguishes even the non-data formats.
+ * Returns 1 for a 0x01 data packet, 0 for other formats, or a negative error. */
 int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out);
 
 #endif /* TB710FU_NVT_H */

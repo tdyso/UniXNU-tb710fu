@@ -581,6 +581,7 @@ static void *displayServices() {
 - (BOOL)setTorch:(BOOL)on { return writeSysctlInt("kern.tb710fu_torch", on ? 80 : 0); }
 - (BOOL)setDoubleTap:(BOOL)on { return writeSysctlInt("kern.tb710fu_double_tap_wake", on); }
 - (BOOL)setPen:(BOOL)on { return writeSysctlInt("kern.tb710fu_pen", on); }
++ (BOOL)setPenPairing:(BOOL)searching { return writeSysctlInt("kern.tb710fu_pen_pairing", searching); }
 - (int32_t)readChargeLimit { return readSysctlInt("kern.opd2515.charge_limit", 0); }
 - (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.opd2515.charge_limit", value); }
 - (BOOL)readHallEnable {

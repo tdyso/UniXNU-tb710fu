@@ -148,10 +148,10 @@ const uint8_t tb710fu_hid_pointer_descriptor[] = {
 
 const uint8_t tb710fu_hid_pen_descriptor[] = {
     /* Active Stylus Digitizer (0x0D/0x02 Pen -> 0x20 Stylus), Report ID 4, 9-byte payload:
-     * byte 0: Tip(0x42), Barrel(0x44), SecBarrel(0x5A), Invert(0x3C), InRange(0x32), 3 pad
+     * byte 0: Tip(0x42), Barrel(0x44), SecBarrel(0x5A), Invert(0x3C), InRange(0x32), Button 1, 2 pad
      * bytes 1-2: X (0..32000, physical 0..2735 in 0.1mm)
      * bytes 3-4: Y (0..20000, physical 0..1710 in 0.1mm)
-     * bytes 5-6: Tip Pressure (0x30, 0..4095)
+     * bytes 5-6: Tip Pressure (0x30, 0..8191)
      * byte 7: X Tilt (0x3D, -60..60 deg)
      * byte 8: Y Tilt (0x3E, -60..60 deg) */
     HID_USAGE_PAGE, HID_PAGE_DIGITIZER,
@@ -170,8 +170,14 @@ const uint8_t tb710fu_hid_pen_descriptor[] = {
     HID_REPORT_SIZE, 1u,
     HID_REPORT_COUNT, 5u,
     HID_INPUT, INPUT_DATA_VAR_ABS,
-    HID_REPORT_SIZE, 3u,
+    /* Apple's public IOHIDFamily/IOHIDEventDriver.cpp maps Button 1 to
+     * the same mask bit as a native tip press. Keep it on this stylus,
+     * in the same report. WindowServer behavior on 26C5035r is unverified. */
+    HID_USAGE_PAGE, 0x09u,                       /* Button */
+    HID_USAGE, 0x01u,                            /* Button 1 */
     HID_REPORT_COUNT, 1u,
+    HID_INPUT, INPUT_DATA_VAR_ABS,
+    HID_REPORT_SIZE, 2u,
     HID_INPUT, INPUT_CONST_VAR_ABS,
     HID_USAGE_PAGE, HID_PAGE_DESKTOP,
     0x55u, 0x0Eu,                                /* Unit Exponent (-2: 0.1 mm) */
@@ -192,7 +198,7 @@ const uint8_t tb710fu_hid_pen_descriptor[] = {
     0x55u, 0x00u,                                /* Unit Exponent (0) */
     0x65u, 0x00u,                                /* Unit (None) */
     HID_USAGE, 0x30u,                            /* Tip Pressure */
-    0x26u, 0xFFu, 0x0Fu,                         /* Logical Maximum 4095 */
+    0x26u, 0xFFu, 0x1Fu,                         /* Logical Maximum 8191 */
     0x45u, 0x00u,                                /* Physical Maximum 0 */
     HID_REPORT_SIZE, 16u,
     HID_REPORT_COUNT, 1u,
@@ -212,11 +218,12 @@ const uint8_t tb710fu_hid_pen_descriptor[] = {
 };
 
 const uint8_t tb710fu_hid_pogo_mouse_descriptor[] = {
-    /* Relative Mouse + Wheel for Pogo Touchpad (4 bytes, no Report ID):
+    /* Relative Mouse + Wheel + Pan for Pogo Touchpad (5 bytes, no Report ID):
      * byte 0: Left(bit0), Right(bit1), 6 pad
      * byte 1: rel X (-127..127)
      * byte 2: rel Y (-127..127)
-     * byte 3: rel Wheel (-127..127) */
+     * byte 3: rel Wheel (-127..127)
+     * byte 4: rel AC Pan (-127..127) */
     HID_USAGE_PAGE, HID_PAGE_DESKTOP,
     HID_USAGE, 0x02u,                            /* Mouse */
     HID_COLLECTION, 0x01u,                       /* Application */
@@ -241,6 +248,10 @@ const uint8_t tb710fu_hid_pogo_mouse_descriptor[] = {
     0x25u, 0x7Fu,                                /* Logical Maximum 127 */
     HID_REPORT_SIZE, 8u,
     HID_REPORT_COUNT, 3u,
+    HID_INPUT, 0x06u,                            /* Data, Var, Rel */
+    HID_USAGE_PAGE, 0x0cu,                       /* Consumer */
+    0x0au, 0x38u, 0x02u,                         /* AC Pan */
+    HID_REPORT_COUNT, 1u,
     HID_INPUT, 0x06u,                            /* Data, Var, Rel */
     HID_END_COLLECTION,
     HID_END_COLLECTION,
@@ -358,7 +369,7 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
     if (!report || bytes < TB710FU_HID_PEN_BYTES) return 0;
     if (x > 32000u) x = 32000u;
     if (y > 20000u) y = 20000u;
-    if (pressure > 4095u) pressure = 4095u;
+    if (pressure > 8191u) pressure = 8191u;
     if (tilt_x > 60) tilt_x = 60;
     if (tilt_x < -60) tilt_x = -60;
     if (tilt_y > 60) tilt_y = 60;
@@ -368,6 +379,7 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
     if (barrel1) flags |= (1u << 1);
     if (barrel2) flags |= (1u << 2);
     if (in_range) flags |= (1u << 4);
+    if (in_range && tip) flags |= (1u << 5);
 
     report[0] = TB710FU_HID_PEN_REPORT_ID;
     report[1] = flags;
@@ -383,13 +395,14 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
 }
 
 unsigned tb710fu_hid_pogo_mouse_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel,
-                                       uint8_t *report, size_t bytes)
+                                       int8_t pan, uint8_t *report, size_t bytes)
 {
     if (!report || bytes < TB710FU_HID_POGO_MOUSE_BYTES) return 0;
     report[0] = buttons & 0x03u;
     report[1] = (uint8_t)dx;
     report[2] = (uint8_t)dy;
     report[3] = (uint8_t)wheel;
+    report[4] = (uint8_t)pan;
     return TB710FU_HID_POGO_MOUSE_BYTES;
 }
 

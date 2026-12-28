@@ -548,6 +548,19 @@ int tb710fu_nvt_download_firmware(struct tb710fu_nvt_chip *chip, const uint8_t *
     return diag->rc ? diag->rc : TB710FU_NVT_ERR_TIMEOUT;
 }
 
+int tb710fu_nvt_resume_recovery(struct tb710fu_nvt_resume *resume, int count, uint8_t first)
+{
+    if (count >= 0) resume->armed = 0;
+    /* ERR_FRAME means the decoder checked all six marker bytes. Read errors
+     * and watchdog frames break the run without completing the wake. */
+    if (!resume->armed || count != TB710FU_NVT_ERR_FRAME || first != 0x77u) {
+        resume->streak = 0u;
+        return 0;
+    }
+    if (resume->streak < TB710FU_NVT_WATCHDOG_FRAMES) resume->streak++;
+    return resume->streak == TB710FU_NVT_WATCHDOG_FRAMES;
+}
+
 int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
                               unsigned width, unsigned height,
                               struct tb710fu_nvt_point *points, size_t capacity)
@@ -869,7 +882,7 @@ int tb710fu_nvt_core_process(struct tb710fu_nvt_core *core, const uint8_t *frame
     return candidates > max ? max : candidates;
 }
 
-int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable)
+static int pen_command(struct tb710fu_nvt_chip *chip, uint8_t opcode, uint8_t value)
 {
     uint8_t cmd[2];
     uint8_t ack = 0xFFu;
@@ -877,18 +890,37 @@ int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable)
     int rc;
 
     if (!chip || !chip->bus) return TB710FU_NVT_ERR_PARAM;
-    cmd[0] = TB710FU_NVT_HOST_CMD_PEN;
-    cmd[1] = enable ? 0x01u : 0x00u;
-    rc = tb710fu_nvt_write(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, cmd, sizeof(cmd));
-    if (rc != TB710FU_NVT_OK) return rc;
-
+    cmd[0] = opcode;
+    cmd[1] = value;
+    /* The board's nvt_ext_cmd_store retries the command itself on a nonzero
+     * acknowledgement. Polling the same unaccepted write cannot recover it. */
     for (retry = 0; retry < 5; ++retry) {
+        rc = tb710fu_nvt_write(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, cmd, sizeof(cmd));
+        if (rc != TB710FU_NVT_OK) return rc;
         if (chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 20u);
         rc = tb710fu_nvt_read(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, &ack, 1u);
         if (rc != TB710FU_NVT_OK) return rc;
         if (ack == 0x00u) return TB710FU_NVT_OK;
     }
     return TB710FU_NVT_ERR_TIMEOUT;
+}
+
+int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable)
+{
+    return pen_command(chip, TB710FU_NVT_HOST_CMD_PEN, enable ? 1u : 0u);
+}
+
+int tb710fu_nvt_set_pen_pairing(struct tb710fu_nvt_chip *chip, int searching)
+{
+    /* NT36532 support_pen modes 2/3 start and stop BLE discovery. The
+     * controller does not choose a peer or confirm a macOS pairing prompt. */
+    return pen_command(chip, TB710FU_NVT_HOST_CMD_PEN, searching ? 2u : 3u);
+}
+
+int tb710fu_nvt_pen_notification(const uint8_t *report, size_t bytes)
+{
+    /* DATA_PROTOCOL 30, function page 5. SPI address byte already removed. */
+    return report && bytes >= 3u && (report[0] >> 3) == 30u && report[1] == 5u;
 }
 
 int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out)
@@ -902,9 +934,24 @@ int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_n
 
     p = report + TB710FU_NVT_PEN_OFFSET;
     memset(out, 0, sizeof(*out));
-    out->format_id = p[0];
-    if (p[0] != 0x01u)
+    /* The trailer is stale on a mode change. In particular 0xff here does
+     * not mean the pen departed during detection or entry. */
+    if (tb710fu_nvt_pen_notification(report, bytes)) {
+        switch (report[2]) {
+        case 0: out->kind = TB710FU_NVT_PEN_OUT_OF_RANGE; break;
+        case 1: out->kind = TB710FU_NVT_PEN_DETECTED; break;
+        case 2: out->kind = TB710FU_NVT_PEN_ENTERED; break;
+        default: out->kind = TB710FU_NVT_PEN_UNKNOWN; break;
+        }
         return 0;
+    }
+    out->format_id = p[0];
+    if (p[0] != 0x01u) {
+        /* Identity packets can be interleaved with a stroke. Ignore their payload. */
+        if (p[0] == 0xf0u || p[0] == 0xf1u) out->kind = TB710FU_NVT_PEN_IDENTITY;
+        if (p[0] == 0xffu) out->kind = TB710FU_NVT_PEN_ABSENT;
+        return 0;
+    }
 
     x = (uint16_t)(((uint16_t)p[1] << 8) | p[2]);
     y = (uint16_t)(((uint16_t)p[3] << 8) | p[4]);
@@ -929,5 +976,8 @@ int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_n
     out->btn1 = p[11] & 0x01u;
     out->btn2 = (p[11] >> 1) & 0x01u;
     out->battery = p[12];
+    if (pressure) out->kind = TB710FU_NVT_PEN_CONTACT;
+    else if (out->distance) out->kind = TB710FU_NVT_PEN_HOVER;
+    else out->kind = TB710FU_NVT_PEN_OUT_OF_RANGE;
     return 1;
 }

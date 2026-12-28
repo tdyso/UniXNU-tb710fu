@@ -187,7 +187,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     double                _lastTouchNormY;
     IOHIDDeviceRef        _ctrlDev;
     IOHIDManagerRef       _extKbdMgr;
-    NSMutableSet<NSValue *> *_extKbdSet;
+    NSMutableDictionary<NSValue *, NSNumber *> *_extKbdDevices;
     IONotificationPortRef _notifyPort;
     io_object_t           _interestNotif;
     io_service_t          _ctrlService;
@@ -299,7 +299,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         _rotationAnimation = YES;
         _rotationInFlight = NO;
         _cfg = opd2515_touch::defaultGestureConfig();
-        _extKbdSet = [NSMutableSet set];
+        _extKbdDevices = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -336,6 +336,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         OPDTouchBridge *s = weakSelf;
         if (!s) return;
         if (!s->_hidConnected) [s reconnectIOKitIfNeeded];
+        // The desktop poll returns early while locked. Pogo detach does not
+        // remove its HID service, so check it on the existing timer as well.
+        if (s.onLockKeyboardCheck) s.onLockKeyboardCheck();
         [s pollKernelModeAndPrefsLight];
     }];
 }
@@ -354,7 +357,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     if (_ctrlService)   { IOObjectRelease(_ctrlService); _ctrlService = 0; }
     if (_notifyPort)    { IONotificationPortDestroy(_notifyPort); _notifyPort = NULL; }
     if (_extKbdMgr)     { IOHIDManagerClose(_extKbdMgr, kIOHIDOptionsTypeNone); CFRelease(_extKbdMgr); _extKbdMgr = NULL; }
-    [_extKbdSet removeAllObjects];
+    [_extKbdDevices removeAllObjects];
     if (_touchMgr)      { IOHIDManagerClose(_touchMgr, kIOHIDOptionsTypeNone); CFRelease(_touchMgr); _touchMgr = NULL; }
     if (_hidMgr)        { IOHIDManagerClose(_hidMgr, kIOHIDOptionsTypeNone); CFRelease(_hidMgr); _hidMgr = NULL; }
 }
@@ -1140,6 +1143,21 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // -----------------------------------------------------------------------------
 // External Physical Keyboard Monitor (excludes self 0x0627:0x0001, zero polling)
 // -----------------------------------------------------------------------------
+// The desktop set also contains devices with secondary shortcut collections.
+// A pen button or software HID cannot replace a keyboard on the lock screen.
+static BOOL isLockScreenTypingKeyboard(IOHIDDeviceRef dev) {
+    id builtIn = (__bridge id)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDBuiltInKey));
+    if ([builtIn isEqual:@YES]) return NO; // The built-in Pogo device is checked separately.
+    // IOHIDUserDevice publishes HIDVirtualDevice independently of its transport.
+    id virtualDevice = (__bridge id)IOHIDDeviceGetProperty(dev, CFSTR("HIDVirtualDevice"));
+    if ([virtualDevice isEqual:@YES]) return NO;
+    id transport = (__bridge id)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDTransportKey));
+    if ([transport isEqual:@"Virtual"]) return NO;
+    NSNumber *page = (__bridge NSNumber *)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDPrimaryUsagePageKey));
+    NSNumber *usage = (__bridge NSNumber *)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDPrimaryUsageKey));
+    return [page isEqual:@1] && [usage isEqual:@6];
+}
+
 - (void)setupExternalKeyboardMonitor {
     _extKbdMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!_extKbdMgr) return;
@@ -1161,7 +1179,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             CFSetGetValues(devs, (const void **)arr.data());
             for (IOHIDDeviceRef d : arr) {
                 if (d && !isSelfVirtualKeyboard(d)) {
-                    [_extKbdSet addObject:[NSValue valueWithPointer:d]];
+                    _extKbdDevices[[NSValue valueWithPointer:d]] = @(isLockScreenTypingKeyboard(d));
                 }
             }
         }
@@ -1172,18 +1190,27 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 
 - (void)handleExternalKeyboardDevice:(IOHIDDeviceRef)dev added:(BOOL)added {
     NSValue *key = [NSValue valueWithPointer:dev];
-    if (added) [_extKbdSet addObject:key];
-    else       [_extKbdSet removeObject:key];
+    if (added) _extKbdDevices[key] = @(isLockScreenTypingKeyboard(dev));
+    else       [_extKbdDevices removeObjectForKey:key];
     [self refreshHardwareKeyboard];
+    if (self.onLockKeyboardCheck) self.onLockKeyboardCheck();
 }
 
-- (void)refreshHardwareKeyboard {
+static BOOL pogoKeyboardConnected(void) {
     int attached = 0, enabled = 0;
     size_t n = sizeof(attached);
     BOOL pogo = !sysctlbyname("kern.tb710fu_pogo_attached", &attached, &n, nullptr, 0) && attached == 1;
     n = sizeof(enabled);
     pogo = pogo && !sysctlbyname("kern.tb710fu_pogo", &enabled, &n, nullptr, 0) && enabled == 1;
-    BOOL nowHas = pogo || _extKbdSet.count > 0;
+    return pogo;
+}
+
+- (BOOL)hasLockScreenTypingKeyboard {
+    return pogoKeyboardConnected() || [_extKbdDevices.allValues containsObject:@YES];
+}
+
+- (void)refreshHardwareKeyboard {
+    BOOL nowHas = pogoKeyboardConnected() || _extKbdDevices.count > 0;
     if (nowHas != _hasExternalHardwareKeyboard) {
         _hasExternalHardwareKeyboard = nowHas;
         if (self.onExternalKeyboardChanged) self.onExternalKeyboardChanged(nowHas);

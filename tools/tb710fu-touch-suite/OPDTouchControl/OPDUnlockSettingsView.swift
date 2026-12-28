@@ -86,6 +86,15 @@ final class OPDUnlockDaemonClient {
     /// re-entered while a prior 3–5 s Fast User Switching transition is still in flight.
     /// Cleared only on `com.apple.screenIsUnlocked` or `sessionDidBecomeActiveNotification`.
     private static var switchedForCurrentLock: Bool = false
+    /// Tracks whether the display is currently asleep (`NSWorkspace.screensDidSleepNotification`).
+    /// Calling `SACSwitchToLoginWindow()` while Display Sleep is active (or while WindowServer's
+    /// layer=2147483646 full-screen sleep curtain window is onscreen) switches this user session
+    /// off-console BEFORE WindowServer's Display Wake can order-out the curtain window, permanently
+    /// stranding an opaque black layer=2147483646 overlay over the desktop after unlock!
+    private static var displayIsAsleep: Bool = false
+    private static var pendingSwitchOnDisplayWake: Bool = false
+    private static var pendingSwitchSource: String = "display_wake"
+    private static var wakeRetryGeneration: UInt64 = 0
 
     typealias SACVoidFn = @convention(c) () -> Void
     private static let loginFrameworkHandle: UnsafeMutableRawPointer? =
@@ -112,13 +121,110 @@ final class OPDUnlockDaemonClient {
         return v
     }
 
+    /// Detects WindowServer's full-screen Display Sleep curtain window (`layer == Int32.max - 1`,
+    /// `owner == "Window Server"`, onscreen, alpha > 0) so we never switch sessions while it is live.
+    private static func hasActiveSleepCurtainWindow() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 2147483646 else { continue }
+            guard let owner = info[kCGWindowOwnerName as String] as? String, owner == "Window Server" else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 0.0
+            let onscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            if onscreen && alpha > 0.01 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func displaySleepBlankState() -> (deferNeeded: Bool, asleepFlag: Bool, cgAsleep: Bool, curtain: Bool) {
+        cacheLock.lock()
+        let flag = displayIsAsleep
+        cacheLock.unlock()
+        let cgAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        let curtain = hasActiveSleepCurtainWindow()
+        return (flag || cgAsleep || curtain, flag, cgAsleep, curtain)
+    }
+
+    static func noteDisplayDidSleep() {
+        cacheLock.lock()
+        displayIsAsleep = true
+        wakeRetryGeneration &+= 1
+        cacheLock.unlock()
+    }
+
+    static func noteDisplayDidWake() {
+        cacheLock.lock()
+        displayIsAsleep = false
+        let shouldSwitch = pendingSwitchOnDisplayWake
+        let src = pendingSwitchSource
+        wakeRetryGeneration &+= 1
+        let gen = wakeRetryGeneration
+        cacheLock.unlock()
+        guard shouldSwitch else { return }
+        schedulePendingSwitchAfterWake(generation: gen, source: src, attempt: 0)
+    }
+
+    private static func schedulePendingSwitchAfterWake(generation: UInt64, source: String, attempt: Int) {
+        let delay: TimeInterval = (attempt == 0) ? 0.18 : 0.15
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            cacheLock.lock()
+            let valid = (wakeRetryGeneration == generation) && pendingSwitchOnDisplayWake && !displayIsAsleep
+            cacheLock.unlock()
+            guard valid else { return }
+
+            guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return }
+            let onConsole = (dict[kCGSessionOnConsoleKey as String] as? Bool) ?? true
+            let screenLocked = (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+            if !onConsole || !screenLocked {
+                cacheLock.lock()
+                if wakeRetryGeneration == generation {
+                    pendingSwitchOnDisplayWake = false
+                }
+                cacheLock.unlock()
+                print(String(format: "[%.3f] [kbd-lock] cancel deferred switch on wake onConsole=%d locked=%d",
+                             CACurrentMediaTime(), onConsole ? 1 : 0, screenLocked ? 1 : 0))
+                fflush(stdout)
+                return
+            }
+
+            let cgAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+            let curtain = hasActiveSleepCurtainWindow()
+            if (cgAsleep || curtain) && attempt < 12 {
+                schedulePendingSwitchAfterWake(generation: generation, source: source, attempt: attempt + 1)
+                return
+            }
+
+            cacheLock.lock()
+            if wakeRetryGeneration == generation {
+                pendingSwitchOnDisplayWake = false
+            }
+            cacheLock.unlock()
+
+            if cgAsleep || curtain {
+                print(String(format: "[%.3f] [kbd-lock] abort deferred switch after wake timeout cgAsleep=%d curtain=%d",
+                             CACurrentMediaTime(), cgAsleep ? 1 : 0, curtain ? 1 : 0))
+                fflush(stdout)
+                return
+            }
+
+            switchToLoginWindowIfAuthDBEnabled(source: "wake_from_\(source)")
+        }
+    }
+
     static func resetLockSwitchLatch(source: String = "unlock") {
         cacheLock.lock()
         let was = switchedForCurrentLock
+        let wasPending = pendingSwitchOnDisplayWake
         switchedForCurrentLock = false
+        pendingSwitchOnDisplayWake = false
+        wakeRetryGeneration &+= 1
         cacheLock.unlock()
-        if was {
-            print(String(format: "[%.3f] [kbd-lock] resetLockSwitchLatch src=%@", CACurrentMediaTime(), source))
+        if was || wasPending {
+            print(String(format: "[%.3f] [kbd-lock] resetLockSwitchLatch src=%@ was=%d pending=%d",
+                         CACurrentMediaTime(), source, was ? 1 : 0, wasPending ? 1 : 0))
             fflush(stdout)
         }
     }
@@ -158,6 +264,17 @@ final class OPDUnlockDaemonClient {
             useSwitch = (status?["authdbEnabled"] as? Bool) ?? false
         }
         if useSwitch {
+            let sleepState = displaySleepBlankState()
+            if sleepState.deferNeeded {
+                cacheLock.lock()
+                pendingSwitchOnDisplayWake = true
+                pendingSwitchSource = "trigger_lock"
+                cacheLock.unlock()
+                print(String(format: "[%.3f] [kbd-lock] defer triggerLockScreen until display wake flag=%d cgAsleep=%d curtain=%d",
+                             CACurrentMediaTime(), sleepState.asleepFlag ? 1 : 0, sleepState.cgAsleep ? 1 : 0, sleepState.curtain ? 1 : 0))
+                fflush(stdout)
+                return
+            }
             guard tryAcquireLockSwitchLatch() else { return }
             sacSwitchToLoginWindowFn?()
         } else {
@@ -170,6 +287,9 @@ final class OPDUnlockDaemonClient {
     // macOS's native LockScreen shield blocks all Aqua-session virtual keyboard windows.
     // Strictly latched ONCE per lock cycle (`tryAcquireLockSwitchLatch`) so we never
     // re-enter `SACSwitchToLoginWindow()` and cause SecurityAgent respawn storms.
+    // Crucially, if the lock originated from Display Sleep (or while WindowServer's
+    // layer=2147483646 sleep curtain is onscreen), defer until `screensDidWakeNotification`
+    // so WindowServer cleanly tears down the curtain in this session before FUS switch.
     static func switchToLoginWindowIfAuthDBEnabled(source: String = "unknown") {
         if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
            let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
@@ -185,6 +305,20 @@ final class OPDUnlockDaemonClient {
             enabled = (status?["authdbEnabled"] as? Bool) ?? false
         }
         guard enabled else { return }
+        let sleepState = displaySleepBlankState()
+        if sleepState.deferNeeded {
+            cacheLock.lock()
+            let alreadyPending = pendingSwitchOnDisplayWake
+            pendingSwitchOnDisplayWake = true
+            pendingSwitchSource = source
+            cacheLock.unlock()
+            if !alreadyPending {
+                print(String(format: "[%.3f] [kbd-lock] defer switchToLoginWindow until display wake src=%@ flag=%d cgAsleep=%d curtain=%d",
+                             CACurrentMediaTime(), source, sleepState.asleepFlag ? 1 : 0, sleepState.cgAsleep ? 1 : 0, sleepState.curtain ? 1 : 0))
+                fflush(stdout)
+            }
+            return
+        }
         guard tryAcquireLockSwitchLatch() else { return }
         let now = CACurrentMediaTime()
         let wallMs = Int64(Date().timeIntervalSince1970 * 1000.0)

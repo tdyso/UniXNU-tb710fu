@@ -19,6 +19,8 @@
 #include "Tb710fuInputHardware.h"
 #include "Tb710fuKeys.h"
 #include "Tb710fuNvt.h"
+#include "Tb710fuPogoGestures.h"
+#include "Tb710fuCps8601.h"
 #include "Tb710fuNvtFirmware.h"
 #include "Tb710fuSpmi.h"
 #include "Tb710fuTracker.h"
@@ -327,6 +329,7 @@ struct nvt_model {
     uint8_t memory[0x200000];
     uint32_t page;
     unsigned transfers;
+    unsigned pen_writes, pen_accept_at;
     int fail;
 };
 
@@ -346,6 +349,10 @@ static int nvt_model_xfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
         address = model->page + (uint32_t)(tx[0] & 0x7Fu);
         if (address + len - 1u > sizeof(model->memory)) return -1;
         memcpy(&model->memory[address], &tx[1], len - 1u);
+        if (address == TB710FU_NVT_EVENT_BUF + TB710FU_NVT_EVENT_HOST_CMD &&
+            len == 3u && tx[1] == TB710FU_NVT_HOST_CMD_PEN) {
+            if (++model->pen_writes == model->pen_accept_at) model->memory[address] = 0;
+        }
         return 0;
     }
     address = model->page + (uint32_t)(tx[0] & 0x7Fu);
@@ -398,6 +405,48 @@ static void nvt_make_frame(struct nvt_model *model, uint32_t event_buf, unsigned
     frame[peek + TB710FU_NVT_PEEK_TYPE] = (uint8_t)type;
 }
 
+static void test_nvt_resume_recovery(void)
+{
+    struct tb710fu_nvt_resume resume = {0};
+    struct tb710fu_nvt_point points[TB710FU_NVT_MAX_CONTACTS];
+    uint8_t report[TB710FU_NVT_POINT_REPORT_BYTES] = {0};
+    unsigned i;
+    int count;
+
+    memset(report, 0x77, 6);
+    count = tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
+                                      points, TB710FU_NVT_MAX_CONTACTS);
+    CHECK_EQ(count, TB710FU_NVT_ERR_FRAME);
+    for (i = 0; i < 10u; ++i)
+        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+
+    resume.armed = 1;
+    for (i = 0; i < 9u; ++i)
+        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, TB710FU_NVT_ERR_BUS, 0), 0);
+    CHECK_EQ(resume.streak, 0u);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, 0xfdu), 0);
+    CHECK_EQ(resume.streak, 0u);
+    for (i = 0; i < 9u; ++i)
+        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 1);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 1);
+    CHECK_EQ(resume.streak, 10u);
+
+    /* A partial marker is a normal idle report. It ends the wake window. */
+    report[5] = 0u;
+    count = tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
+                                      points, TB710FU_NVT_MAX_CONTACTS);
+    CHECK_EQ(count, 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(resume.armed, 0);
+    CHECK_EQ(resume.streak, 0u);
+    resume.armed = 1;
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, 1, 0x09u), 0);
+    CHECK_EQ(resume.armed, 0);
+}
+
 static void test_nvt(void)
 {
     static struct nvt_model model;
@@ -421,6 +470,28 @@ static void test_nvt(void)
              TB710FU_NVT_OK);
     CHECK_EQ(tb710fu_nvt_chip_init(&chip, &bus, scratch, 2u, rx, sizeof(rx)),
              TB710FU_NVT_ERR_PARAM);
+
+    model.pen_accept_at = 2;
+    CHECK_EQ(tb710fu_nvt_set_pen_support(&chip, 1), TB710FU_NVT_OK);
+    CHECK_EQ(model.pen_writes, 2u);
+    CHECK_EQ(model.memory[chip.event_buf + TB710FU_NVT_EVENT_HOST_CMD + 1], 1u);
+    model.pen_writes = 0;
+    model.pen_accept_at = 1;
+    CHECK_EQ(tb710fu_nvt_set_pen_support(&chip, 0), TB710FU_NVT_OK);
+    CHECK_EQ(model.pen_writes, 1u);
+    CHECK_EQ(model.memory[chip.event_buf + TB710FU_NVT_EVENT_HOST_CMD + 1], 0u);
+    model.pen_writes = 0;
+    model.pen_accept_at = 0;
+    CHECK_EQ(tb710fu_nvt_set_pen_support(&chip, 1), TB710FU_NVT_ERR_TIMEOUT);
+    CHECK_EQ(model.pen_writes, 5u);
+    for (int searching = 0; searching <= 1; ++searching) {
+        model.pen_writes = 0;
+        model.pen_accept_at = 2;
+        CHECK_EQ(tb710fu_nvt_set_pen_pairing(&chip, searching), TB710FU_NVT_OK);
+        CHECK_EQ(model.pen_writes, 2u);
+        CHECK_EQ(model.memory[chip.event_buf + TB710FU_NVT_EVENT_HOST_CMD + 1], searching ? 2 : 3);
+    }
+    model.pen_accept_at = 0;
 
     {
         uint8_t report[TB710FU_NVT_POINT_REPORT_BYTES] = {
@@ -633,6 +704,188 @@ static void test_tracker(void)
 }
 
 /* =================================== HID =================================== */
+
+static void test_cps8601(void)
+{
+    struct tb710fu_cps_sample sample;
+    uint8_t ask[] = {0x84, 2, 1, 0, 67};
+    unsigned i;
+    CHECK_EQ(tb710fu_cps_hall_mask(1, 1), 0);
+    CHECK_EQ(tb710fu_cps_hall_mask(0, 1), 1);
+    CHECK_EQ(tb710fu_cps_hall_mask(1, 0), 2);
+    CHECK_EQ(tb710fu_cps_hall_mask(0, 0), 3);
+    CHECK_EQ(tb710fu_cps_hall_mask(-1, 0), -1);
+    CHECK_EQ(tb710fu_cps_hall_mask(0, 2), -1);
+    CHECK_EQ(tb710fu_cps_decode(0x0186, 32, ask, 5, &sample), TB710FU_CPS_UNRECOGNIZED);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0, ask, 5, &sample), TB710FU_CPS_IDLE);
+    for (i = 0; i < 5; ++i)
+        CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, i, &sample), TB710FU_CPS_UNRECOGNIZED);
+    for (i = 0; i <= 6; ++i) {
+        ask[2] = (uint8_t)i;
+        CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 5, &sample), TB710FU_CPS_STATUS);
+        CHECK_EQ(sample.charge, i);
+        CHECK_EQ(sample.percent, 67);
+    }
+    ask[2] = 7;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 5, &sample), TB710FU_CPS_UNRECOGNIZED);
+    ask[2] = 2;
+    ask[4] = 101;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 5, &sample), TB710FU_CPS_UNRECOGNIZED);
+    ask[4] = 100;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 5, &sample), TB710FU_CPS_STATUS);
+    CHECK_EQ(sample.charge, TB710FU_CPS_FULL);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0x220, ask, 5, &sample), TB710FU_CPS_FAULT);
+    CHECK_EQ(sample.percent, -1);
+    CHECK_EQ(sample.charge, TB710FU_CPS_UNKNOWN);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0x420, ask, 5, &sample), TB710FU_CPS_FAULT);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0x820, ask, 5, &sample), TB710FU_CPS_FAULT);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0x60, ask, 5, &sample), TB710FU_CPS_STOP);
+    ask[1] = 1;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 2, &sample), TB710FU_CPS_IDENTITY);
+    ask[1] = 3;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 2, &sample), TB710FU_CPS_STOP);
+    ask[1] = 4;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 2, &sample), TB710FU_CPS_NOTICE);
+    ask[0] = 0;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 2, &sample), TB710FU_CPS_UNRECOGNIZED);
+}
+
+static void test_nvt_pen(void)
+{
+    /* The point report excludes the SPI address byte. A pen starts at byte 65. */
+    uint8_t report[108] = {0};
+    const uint8_t sample[14] = {
+        0x01, 0x12, 0x34, 0x07, 0x89, 0x03, 0x21, 0xf6, 0x0a, 0, 0, 3, 80, 0
+    };
+    uint8_t hid[TB710FU_HID_PEN_BYTES];
+    struct tb710fu_nvt_pen pen;
+    uint8_t *p = report + 65;
+
+    memcpy(p, sample, sizeof(sample));
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, 78u, &pen), TB710FU_NVT_ERR_PARAM);
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_CONTACT);
+    CHECK_EQ(pen.x, 0x1234u);
+    CHECK_EQ(pen.y, 0x0789u);
+    CHECK_EQ(pen.pressure, 0x321u);
+    CHECK_EQ(pen.tilt_x, -10);
+    CHECK_EQ(pen.tilt_y, 10);
+    CHECK_EQ(tb710fu_hid_pen_report(1, 1, pen.btn1, pen.btn2, pen.x, pen.y, pen.pressure,
+                                    pen.tilt_x, pen.tilt_y, hid, sizeof(hid)), sizeof(hid));
+    CHECK_EQ(hid[0], TB710FU_HID_PEN_REPORT_ID);
+    CHECK_EQ(hid[1], 0x37u); /* Both barrel switches, Tip, In Range and Button 1. */
+    CHECK_EQ(hid[6], 0x21u);
+    CHECK_EQ(hid[7], 3u);
+    CHECK_EQ(hid[8], 0xf6u);
+    CHECK_EQ(hid[9], 0x0au);
+
+    /* Report 4 keeps the original five switches and the X/Y byte offsets. */
+    {
+        static const uint8_t switches[] = {
+            0x75, 1, 0x95, 5, 0x81, 2,          /* five one-bit digitizer fields */
+            0x05, 9, 0x09, 1, 0x95, 1, 0x81, 2, /* Button 1 at bit 5 */
+            0x75, 2, 0x81, 3, 0x05, 1           /* two constant bits, then Desktop */
+        };
+        static const uint8_t stroke[][3] = {
+            /* range, tip, flags */
+            {1, 0, 0x10}, {1, 1, 0x31}, {1, 1, 0x31}, {1, 0, 0x10}, {0, 0, 0},
+            {1, 1, 0x31}, {0, 0, 0}, /* direct exit while dragging */
+            {0, 1, 0x01}             /* stale Tip alone must not assert Button 1 */
+        };
+        unsigned i;
+        CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_pen_descriptor,
+                                        tb710fu_hid_pen_descriptor_bytes, 4u), 72u);
+        CHECK(contains_bytes(tb710fu_hid_pen_descriptor, tb710fu_hid_pen_descriptor_bytes,
+                             switches, sizeof(switches)));
+        for (i = 0; i < sizeof(stroke) / sizeof(stroke[0]); ++i) {
+            const uint16_t x = (uint16_t)(0x1200u + i);
+            CHECK_EQ(tb710fu_hid_pen_report(stroke[i][0], stroke[i][1], 0, 0, x, 0x789u,
+                                            stroke[i][1], 0, 0, hid, sizeof(hid)), 10u);
+            CHECK_EQ(hid[0], 4u);
+            CHECK_EQ(hid[1], stroke[i][2]);
+            CHECK_EQ(hid[2] | (hid[3] << 8), x);
+            CHECK_EQ(hid[4] | (hid[5] << 8), 0x789u);
+        }
+    }
+
+    /* Haptic uplink carries a 13-bit pressure sample. Test both boundaries
+     * and a value in the upper half, through the HID report and descriptor. */
+    {
+        static const uint16_t raw[] = {4095u, 4096u, 6251u, 8191u, 65535u};
+        const uint8_t maximum[] = {0x26u, 0xffu, 0x1fu};
+        unsigned i;
+        for (i = 0; i + sizeof(maximum) <= tb710fu_hid_pen_descriptor_bytes; ++i)
+            if (!memcmp(tb710fu_hid_pen_descriptor + i, maximum, sizeof(maximum))) break;
+        CHECK(i + sizeof(maximum) <= tb710fu_hid_pen_descriptor_bytes);
+        for (i = 0; i < sizeof(raw) / sizeof(raw[0]); ++i) {
+            uint16_t expect = raw[i] > 8191u ? 8191u : raw[i];
+            p[5] = (uint8_t)(raw[i] >> 8);
+            p[6] = (uint8_t)raw[i];
+            CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+            CHECK_EQ(pen.pressure, expect);
+            CHECK_EQ(tb710fu_hid_pen_report(1, 1, 0, 0, pen.x, pen.y, raw[i], 0, 0,
+                                            hid, sizeof(hid)), sizeof(hid));
+            CHECK_EQ(hid[6], (uint8_t)expect);
+            CHECK_EQ(hid[7], (uint8_t)(expect >> 8));
+        }
+    }
+
+    p[0] = 0xf0u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_IDENTITY);
+    CHECK_EQ(pen.x, 0u);
+    CHECK_EQ(pen.pressure, 0u);
+    p[0] = 0x01u;
+    p[5] = p[6] = p[11] = 0u;
+    p[10] = 5u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_HOVER);
+    CHECK_EQ(pen.distance, 5u);
+    p[7] = 127u;
+    p[8] = 128u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.tilt_x, 60);
+    CHECK_EQ(pen.tilt_y, -60);
+    CHECK_EQ(tb710fu_hid_pen_report(1, 0, 0, 0, pen.x, pen.y, pen.pressure,
+                                    pen.tilt_x, pen.tilt_y, hid, sizeof(hid)), sizeof(hid));
+    CHECK_EQ(hid[1], 0x10u);
+    CHECK_EQ(hid[6] | hid[7], 0);
+    CHECK_EQ(hid[8], 60u);
+    CHECK_EQ(hid[9], 0xc4u);
+    p[10] = 0u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_OUT_OF_RANGE);
+    p[0] = 0xffu;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_ABSENT);
+    p[0] = 0x02u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_UNKNOWN);
+    p[0] = 0xf1u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_IDENTITY);
+    CHECK_EQ(pen.x, 0u);
+    p[0] = 0xffu;
+    report[0] = 30u << 3;
+    report[1] = 5u;
+    report[2] = 1u;
+    CHECK(!tb710fu_nvt_pen_notification(report, 2u));
+    CHECK(tb710fu_nvt_pen_notification(report, sizeof(report)));
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_DETECTED);
+    report[2] = 2u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_ENTERED);
+    memcpy(p, sample, sizeof(sample));
+    report[2] = 0u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_OUT_OF_RANGE);
+    CHECK_EQ(pen.pressure, 0u);
+    report[1] = 4u;
+    CHECK(!tb710fu_nvt_pen_notification(report, sizeof(report)));
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_CONTACT);
+}
 
 static void test_hid(void)
 {
@@ -1212,17 +1465,174 @@ static void test_backlight_panel(void)
 
 /* =================================== main ================================== */
 
+static void test_pogo_gestures(void)
+{
+    struct tb710fu_pogo_motion pad = {0};
+    struct tb710fu_pogo_delta d;
+    int8_t id[] = {1, 3, 6, 15};
+    int32_t x[] = {400, 600, 800, 1000}, y[] = {500, 500, 500, 500};
+    uint8_t report[5];
+    const unsigned all = POGO_PINCH | POGO_THREE_X | POGO_THREE_Y | POGO_FOUR_X | POGO_FOUR_Y;
+    const uint8_t pan[] = {0x05, 0x0c, 0x0a, 0x38, 0x02, 0x95, 1, 0x81, 6};
+    CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_pogo_mouse_descriptor,
+                                   tb710fu_hid_pogo_mouse_descriptor_bytes, 0u), 40u);
+    CHECK(contains_bytes(tb710fu_hid_pogo_mouse_descriptor,
+                         tb710fu_hid_pogo_mouse_descriptor_bytes, pan, sizeof(pan)));
+    CHECK_EQ(tb710fu_hid_pogo_mouse_report(7, -1, 2, -3, 4, report, 4), 0u);
+    CHECK_EQ(tb710fu_hid_pogo_mouse_report(7, -1, 2, -3, 4, report, sizeof(report)), 5u);
+    CHECK(report[0] == 3 && report[1] == 255 && report[2] == 2 && report[3] == 253 && report[4] == 4);
+
+    const uint32_t defaults = pogo_pack_options(all, 150, 22);
+    const uint32_t noGestures = pogo_pack_options(0, 150, 22);
+#define STEP(n) pogo_motion_step(&pad, (n), id, x, y, defaults, 0)
+    CHECK(!STEP(1).claimed && !pad.count);
+    CHECK(!STEP(2).claimed);
+    CHECK(!STEP(1).claimed && pad.mode == POGO_UNTIL_UP);
+    x[0] += 96;
+    CHECK(STEP(1).claimed);
+    x[0] -= 96;
+    CHECK(STEP(2).claimed);
+    CHECK(!STEP(0).claimed && !pad.count);
+    (void)STEP(2);
+    CHECK(!pogo_motion_step(&pad, 1, id + 1, x + 1, y + 1, defaults, 0).claimed);
+    CHECK(STEP(1).claimed);
+    (void)STEP(0);
+    (void)STEP(2);
+    x[0] = x[1] = 500; y[0] = 400; y[1] = 600;
+    d = STEP(2);
+    CHECK(d.claimed && !d.pan && !d.wheel && !d.zoom);
+    (void)STEP(0);
+    x[0] = 400; x[1] = 600; y[0] = y[1] = 500;
+    (void)STEP(2);
+    x[0] -= 95; x[1] += 95;
+    CHECK(!pogo_motion_step(&pad, 2, id, x, y, noGestures, 0).claimed);
+    x[1]++;
+    d = pogo_motion_step(&pad, 2, id, x, y, noGestures, 0);
+    CHECK(d.claimed && !d.pan && !d.wheel && !d.zoom);
+    (void)STEP(0);
+    x[0] = 400; x[1] = 600;
+    (void)STEP(2);
+    x[1] += 80;
+    d = STEP(2);
+    CHECK(d.claimed && !d.zoom && !d.pan && !d.wheel);
+    x[1] -= 80;
+    (void)STEP(0);
+    (void)STEP(2);
+    x[0] += 27; x[1] += 27;
+    CHECK(!STEP(2).claimed);
+    x[0]++; x[1]++; y[0] -= 56; y[1] -= 56;
+    d = STEP(2);
+    CHECK(d.claimed && d.pan == 1 && d.wheel == 2 && !d.zoom);
+    x[0] -= 60; x[1] += 60;
+    CHECK(!STEP(2).zoom);
+    (void)STEP(0);
+    (void)STEP(2);
+    x[0] -= 55; x[1] += 55;
+    d = STEP(2);
+    CHECK(d.zoom == 1 && d.claimed && !d.wheel && !d.pan);
+    x[0] += 55; x[1] -= 55;
+    CHECK(STEP(2).zoom == -1);
+    (void)STEP(0);
+
+    for (unsigned n = 3; n <= 4; ++n) {
+        (void)STEP(n);
+        for (unsigned i = 0; i < n; ++i) x[i] -= 150;
+        d = STEP(n);
+        CHECK(d.swipeX == -1 && !d.swipeY && !d.wheel && !d.pan);
+        CHECK(!STEP(n).swipeX);
+        (void)STEP(2);
+        y[0] += 100; y[1] += 100;
+        CHECK(!STEP(2).wheel);
+        (void)STEP(0);
+        (void)STEP(n);
+        for (unsigned i = 0; i < n; ++i) y[i] += 151;
+        CHECK(STEP(n).swipeY == 1);
+        (void)STEP(0);
+    }
+    (void)STEP(2);
+    const int8_t firstId = id[0];
+    const int32_t firstX = x[0], firstY = y[0];
+    id[0] = id[1]; x[0] = x[1]; y[0] = y[1];
+    id[1] = firstId; x[1] = firstX; y[1] = firstY;
+    CHECK(!STEP(2).claimed);
+    id[1] = 8;
+    CHECK(STEP(2).claimed && pad.mode == POGO_UNTIL_UP);
+    pogo_motion_reset(&pad);
+    (void)STEP(3);
+    y[0] -= 180; y[1] -= 180; y[2] -= 180;
+    CHECK(!pogo_motion_step(&pad, 3, id, x, y, pogo_pack_options(POGO_FOUR_Y, 150, 22), 0).swipeY);
+    (void)STEP(0);
+    (void)STEP(2);
+    y[0] -= 60; y[1] -= 60;
+    CHECK(!pogo_motion_step(&pad, 2, id, x, y, defaults, 1).wheel);
+    CHECK(pad.mode == POGO_UNTIL_UP);
+#undef STEP
+}
+
+static void test_pogo_scroll_speed(void)
+{
+    struct tb710fu_pogo_motion pad = {0};
+    const int8_t id[] = {1, 2, 3};
+    int32_t x[] = {1000, 1200, 1400}, y[] = {1000, 1000, 1000};
+    struct tb710fu_pogo_delta d;
+    (void)pogo_motion_step(&pad, 2, id, x, y, 0, 0);
+    y[0] -= 28; y[1] -= 28;
+    CHECK(pogo_motion_step(&pad, 2, id, x, y, 0, 0).wheel == 1);
+    (void)pogo_motion_step(&pad, 0, id, x, y, 0, 0);
+#define SCROLL(n, px) pogo_motion_step(&pad, (n), id, x, y, pogo_pack_options(POGO_THREE_X, 150, (px)), 0)
+    (void)SCROLL(2, 30);
+    x[0] += 28; x[1] += 28; y[0] -= 28; y[1] -= 28;
+    d = SCROLL(2, 30);
+    CHECK(d.claimed && !d.pan && !d.wheel);
+    x[0] += 10; x[1] += 10; y[0] -= 10; y[1] -= 10;
+    d = SCROLL(2, 30);
+    CHECK(d.pan == 1 && d.wheel == 1);
+    y[0] -= 37; y[1] -= 37;
+    CHECK(!SCROLL(2, 30).wheel);
+    CHECK(!SCROLL(2, 10).wheel);  // 37/38 of a tick becomes 12/13, not two ticks.
+    y[0] += 24; y[1] += 24;
+    CHECK(!SCROLL(2, 10).wheel);
+    y[0]++; y[1]++;
+    CHECK(SCROLL(2, 10).wheel == -1);
+    y[0] += 12; y[1] += 12;
+    CHECK(!SCROLL(2, 10).wheel);
+    (void)SCROLL(0, 10);
+    (void)SCROLL(2, 10);
+    y[0] += 27; y[1] += 27;
+    CHECK(!SCROLL(2, 10).claimed);
+    y[0]++; y[1]++;
+    CHECK(SCROLL(2, 10).wheel == -2);  // new contact, no old remainder
+    x[0] -= 450; x[1] -= 450; y[0] -= 450; y[1] -= 450;
+    d = SCROLL(2, 8);
+    CHECK(d.pan == -45 && d.wheel == 44);
+    x[0] += 451; x[1] += 451;
+    d = SCROLL(2, 8);
+    CHECK(d.claimed && !d.pan && !d.wheel && pad.mode == POGO_UNTIL_UP);
+    (void)SCROLL(0, 8);
+    (void)SCROLL(3, 30);
+    for (unsigned i = 0; i < 3; ++i) x[i] += 149;
+    CHECK(!SCROLL(3, 30).swipeX);
+    for (unsigned i = 0; i < 3; ++i) x[i]++;
+    CHECK(SCROLL(3, 10).swipeX == 1);
+#undef SCROLL
+}
+
 int main(void)
 {
     test_backlight_panel();
     test_geni();
     test_nvt();
+    test_nvt_resume_recovery();
     test_tracker();
     test_hid();
+    test_pogo_gestures();
+    test_pogo_scroll_speed();
     test_input_bootargs();
     test_spmi_and_keys();
     test_firmware();
     test_nvt_download();
+    test_nvt_pen();
+    test_cps8601();
 
     if (g_failures) {
         printf("FAILED %d of %d checks\n", g_failures, g_checks);

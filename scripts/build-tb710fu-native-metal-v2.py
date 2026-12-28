@@ -24,7 +24,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_METAL_COMMIT = "24d15979cf470f90b312c2c5db42f41a80638e0b"
+NATIVE_METAL_COMMIT = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
 EXPECTED_MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TRIPLE = "arm64e-apple-macos27.0"
 RUST_TRIPLE = "arm64e-apple-darwin"
@@ -65,7 +65,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0038-a750-flat-tls-per-draw-sds-dedup.patch",
     "patches/native-metal/0040-objc-arena-vertex-va-async-upload-and-tex-dirty-masks.patch",
     "patches/native-metal/0041-objc-async-readonly-shadow-sync-and-ws-offload.patch",
-    "patches/native-metal/0042-objc-skip-ws-capture-sync-during-scanout.patch",
+    # 0042 superseded upstream in 7b8620c (nm_v2_is_ws_in_external_update + IOSurfaceIsInUse).
     "patches/native-metal/0043-objc-prefault-iosurface-before-bo-import.patch",
     "patches/native-metal/0044-objc-lockfree-nonpurgeable-buffer-contents.patch",
     "patches/native-metal/0045-metal-plan-incremental-fused-gmem-budget.patch",
@@ -77,6 +77,11 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0051-respect-readonly-blit-targets.patch",
     "patches/native-metal/0052-host-mapped-linear-blits.patch",
     "patches/native-metal/0053-bound-bc-blits-to-selected-mip.patch",
+    "patches/native-metal/0054-ws-iosurface-oom-reclaim-and-fallback.patch",
+    "patches/native-metal/0055-tb710fu-ubwc4-scanout-copy-on-promote.patch",
+    "patches/native-metal/0056-a750-restore-cs-tex-coherency-and-ubwc-reuse-flag-init.patch",
+    "patches/native-metal/0057-submit-diagnostics-opt-in.patch",
+    "patches/native-metal/0058-protected-iosurface-id-import.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
@@ -448,9 +453,11 @@ def build_native_metal_v2(
     if source_view.exists():
         shutil.rmtree(source_view)
     shutil.copytree(source, source_view, ignore=shutil.ignore_patterns(".git", "target"))
+    patch_env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(source_view.parent.resolve()))
     for patch in patches:
-        run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
-        run(["git", "apply", "--no-index", patch], cwd=source_view)
+        run(["git", "apply", "--no-index", "--check", patch], cwd=source_view, env=patch_env)
+        run(["git", "apply", "--no-index", patch], cwd=source_view, env=patch_env)
+
     source = source_view
     objc_dir = source / "objc/NativeAdrenoMetalV2"
     pm4_dir = source / "cpp/pm4-a740"
@@ -688,6 +695,10 @@ def build_native_metal_v2(
     addon_cmd.append(addon_bin)
     run(addon_cmd, env=dict(os.environ, ADRENO_PLUGIN_DIR=str(out_dir)))
 
+    # The preserve-data update does not reinstall the userdata firmware tree.
+    # The sensor driver consumes this entry before native_gpu_addon_release().
+    from tb710fu_sensor_addon import include_board_sensors, SENSOR_PATH, SENSOR_SHA256
+    addon_bin.write_bytes(include_board_sensors(addon_bin.read_bytes()))
     addon_bytes = addon_bin.stat().st_size
     if budget_bytes > 0:
         require(addon_bytes <= budget_bytes, f"gpuaddon.bin ({addon_bytes} B) exceeds budget ({budget_bytes} B)")
@@ -701,6 +712,8 @@ def build_native_metal_v2(
         "addon": addon_bin.name,
         "addon_bytes": addon_bytes,
         "addon_sha256": sha256_file(addon_bin),
+        "sensor_path": SENSOR_PATH,
+        "sensor_sha256": SENSOR_SHA256,
         "budget_bytes": budget_bytes,
         "cdhashes": [cdhash],
     }

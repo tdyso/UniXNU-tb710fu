@@ -151,6 +151,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)setTorch:(BOOL)on;
 - (BOOL)setDoubleTap:(BOOL)on;
 - (BOOL)setPen:(BOOL)on;
++ (BOOL)setPenPairing:(BOOL)searching NS_SWIFT_NAME(setPenPairing(_:));
 - (BOOL)setAlsEnable:(BOOL)enable;
 - (int32_t)readChargeLimit;
 - (BOOL)setChargeLimit:(int32_t)value; // 0=off, 60..95=on

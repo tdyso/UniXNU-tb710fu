@@ -1510,6 +1510,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func show(animated: Bool = true, perfContext: OPDFocusPerfContext? = nil) {
+        guard focusMonitor?.isSessionScreenLocked() != true else { return }
         let tShowStart = CACurrentMediaTime()
         visibilityGeneration &+= 1
         dismissPopover()

@@ -107,9 +107,6 @@ struct tb710fu_pogo_state {
     int32_t touchPrevY;
     int32_t accX;
     int32_t accY;
-    bool scrollValid;
-    int32_t scrollPrevY;
-    int32_t accScrollY;
     uint8_t btnRaw;
     uint8_t btnRawCount;
     uint8_t btnCommitted;

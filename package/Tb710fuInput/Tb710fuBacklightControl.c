@@ -125,6 +125,33 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, pen_sysctl, "I", "TB710FU active stylus (Tab Pen Plus) enable (0/1)");
 
+static int pen_activity_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    uint32_t activity = tb710fu_pen_activity();
+    return SYSCTL_OUT(req, &activity, sizeof(activity));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_activity,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pen_activity_sysctl, "IU", "TB710FU pen approach sequence and dock state");
+
+static int pen_pairing_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_pen_pairing_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (!err && req->newptr) tb710fu_pen_pairing_set(val != 0);
+    return err;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_pairing,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, pen_pairing_sysctl, "I", "TB710FU manual pen discovery request (0=stop, 1=up to 30s)");
+
 static int pogo_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;

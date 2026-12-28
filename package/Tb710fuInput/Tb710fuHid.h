@@ -42,7 +42,7 @@
 #define TB710FU_HID_POINTER_MAX       32767u
 #define TB710FU_HID_PEN_REPORT_ID     4u
 #define TB710FU_HID_PEN_BYTES         10u
-#define TB710FU_HID_POGO_MOUSE_BYTES  4u
+#define TB710FU_HID_POGO_MOUSE_BYTES  5u
 
 #define TB710FU_HID_KEY_POWER         (1u << 0)
 #define TB710FU_HID_KEY_VOLUME_UP     (1u << 1)
@@ -85,9 +85,9 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
                                 int8_t tilt_x, int8_t tilt_y,
                                 uint8_t *report, size_t bytes);
 
-/* Pack one relative touchpad mouse report (buttons, dx, dy, wheel = 4 bytes). */
+/* Pack one relative touchpad mouse report (buttons, dx, dy, wheel, pan). */
 unsigned tb710fu_hid_pogo_mouse_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel,
-                                       uint8_t *report, size_t bytes);
+                                       int8_t pan, uint8_t *report, size_t bytes);
 
 /* Minimal HID item interpreter used by the host tests: returns the total
  * number of Input-report bits the descriptor declares for `report_id`, or 0

@@ -89,6 +89,10 @@ final class OPDFocusMonitor {
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
     var onScreenLockedDetected: (() -> Void)?
     private var wasScreenLocked: Bool = false
+    private var notifiedScreenLocked = false
+    private var unlockWhileInactive = false
+    private var awaitingNewClickSequence = false
+    private var lastSessionChange: CFTimeInterval = -1
 
     private var hideWork: DispatchWorkItem?
     private var mouseDownCheckWork: DispatchWorkItem?
@@ -232,10 +236,13 @@ final class OPDFocusMonitor {
         ) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             let pid = app?.processIdentifier ?? 0
+            let received = CACurrentMediaTime()
             Task { @MainActor [weak self] in
-                self?.checkSecureInputTransition(trigger: "activate_secure")
-                self?.scheduleSecureInputBurst(trigger: "activate_secure")
-                self?.handleFrontAppChanged(pid: pid)
+                guard let self, received > self.lastSessionChange else { return }
+                self.checkSecureInputTransition(trigger: "activate_secure")
+                guard !self.isSessionScreenLocked() else { return }
+                self.scheduleSecureInputBurst(trigger: "activate_secure")
+                self.handleFrontAppChanged(pid: pid)
             }
         })
         // SecurityAgent password prompts deactivate the foreground app without activating
@@ -245,14 +252,17 @@ final class OPDFocusMonitor {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            let received = CACurrentMediaTime()
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, received > self.lastSessionChange, !self.isSessionScreenLocked() else { return }
                 self.scheduleSecureInputBurst(trigger: "deactivate_secure")
                 // Non-activating overlays (Spotlight, XPC sheets) deactivate the front app
                 // without firing didActivateApplicationNotification; probe system-wide focus!
+                let sessionChange = self.lastSessionChange
                 for delay in [0.08, 0.25, 0.50] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible, AXIsProcessTrusted() else { return }
+                        guard let self, self.lastSessionChange == sessionChange, !self.isSessionScreenLocked(),
+                              let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible, AXIsProcessTrusted() else { return }
                         self.evaluateSystemFocusedElementAsync(trigger: "deactivate_focus", allowHide: false)
                     }
                 }
@@ -265,7 +275,7 @@ final class OPDFocusMonitor {
         //    clicks into Spotlight, sheets, or already-focused fields pop BEFORE finger lift.
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] ev in
             let loc = NSEvent.mouseLocation
-            let tDown = CACurrentMediaTime()
+            let tDown = ev.timestamp
             let clicks = ev.clickCount
             Task { @MainActor [weak self] in
                 self?.handleMouseDown(at: loc, timestamp: tDown, clickCount: clicks, isLocal: false)
@@ -273,7 +283,7 @@ final class OPDFocusMonitor {
         }
         localMouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] ev in
             let loc = NSEvent.mouseLocation
-            let tDown = CACurrentMediaTime()
+            let tDown = ev.timestamp
             let clicks = ev.clickCount
             Task { @MainActor [weak self] in
                 self?.handleMouseDown(at: loc, timestamp: tDown, clickCount: clicks, isLocal: true)
@@ -289,7 +299,7 @@ final class OPDFocusMonitor {
             let began = ev.touches(matching: .began, in: nil)
             let ended = ev.touches(matching: .ended, in: nil)
             let loc = NSEvent.mouseLocation
-            let tNow = CACurrentMediaTime()
+            let tNow = ev.timestamp
             if !began.isEmpty && ev.touches(matching: .touching, in: nil).count == 1 {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -302,7 +312,8 @@ final class OPDFocusMonitor {
                 }
             } else if !ended.isEmpty && ev.touches(matching: .touching, in: nil).isEmpty {
                 Task { @MainActor [weak self] in
-                    guard let self, let kbd = self.keyboard else { return }
+                    guard let self, tNow > self.lastSessionChange, !self.isSessionScreenLocked(),
+                          let kbd = self.keyboard else { return }
                     if self.pendingDoubleTapUpCheck && kbd.doubleTapToShowEnabled && !kbd.isVisible {
                         let isLocal = self.pendingDoubleTapIsLocal
                         self.pendingDoubleTapUpCheck = false
@@ -317,10 +328,10 @@ final class OPDFocusMonitor {
         //     by other apps/sheets. Observing 0->1 / 1->0 transitions straight from our driver
         //     guarantees reliable double-tap summoning across ALL apps (0 CPU while dragging).
         bridge?.onTouchScreenEdge = { [weak self] isDown, normX, normY in
+            let tNow = CACurrentMediaTime()
             Task { @MainActor [weak self] in
-                guard let self, let scr = (NSScreen.screens.first ?? NSScreen.main)?.frame else { return }
+                guard let self, tNow > self.lastSessionChange, let scr = (NSScreen.screens.first ?? NSScreen.main)?.frame else { return }
                 let loc = NSPoint(x: normX * scr.width, y: scr.height - normY * scr.height)
-                let tNow = CACurrentMediaTime()
                 if isDown {
                     if self.debugLogging {
                         opdKbdPerfLog(String(format: "[kbd-focus] hidTouch down loc=(%.0f,%.0f) dt=%.3f", loc.x, loc.y, tNow - self.lastTouchOrMouseDownTime))
@@ -337,10 +348,11 @@ final class OPDFocusMonitor {
         // 2) leftMouseUp catches focus changes finalized on release (e.g., web inputs or
         //    controls that focus on mouseUp), SecurityAgent password sheets, double-tap
         //    follow-up when focus settled on release, and auto-hide.
-        mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
+        mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] ev in
             let mouseLoc = NSEvent.mouseLocation
+            let tUp = ev.timestamp
             Task { @MainActor [weak self] in
-                guard let self, let kbd = self.keyboard else { return }
+                guard let self, tUp > self.lastSessionChange, !self.isSessionScreenLocked(), let kbd = self.keyboard else { return }
                 // In macOS 27 kModeTouch, NSEvent.mouseLocation can lag behind the actual finger
                 // coordinate from hidTouch; prefer lastTapScreenLoc when recorded < 0.8s ago.
                 let loc: NSPoint = {
@@ -454,9 +466,51 @@ final class OPDFocusMonitor {
         secureWatchTimer = nil
     }
 
-    private func isSessionScreenLocked() -> Bool {
-        guard geteuid() >= 500,
-              let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+    // A lock-screen tap must never become a desktop show request after unlock.
+    private func invalidateSessionRequests() {
+        lastSessionChange = CACurrentMediaTime()
+        cancelPendingDebounces()
+        evalGeneration &+= 1
+        doubleTapGeneration &+= 1
+        doubleTapDetector.reset()
+        awaitingNewClickSequence = true
+        pendingDoubleTapIsLocal = false
+        lastTapScreenLoc = nil
+        lastTouchOrMouseDownTime = -1
+        lastHidTouchDownTime = -1
+        openedBySecureInput = false
+    }
+
+    func screenLockChanged(_ locked: Bool) {
+        guard geteuid() >= 500 else { return }
+        unlockWhileInactive = false
+        notifiedScreenLocked = locked
+        wasScreenLocked = locked
+        wasSecureInputActive = IsSecureEventInputEnabled()
+        invalidateSessionRequests()
+    }
+
+    func deferKeyboardUnlock() {
+        unlockWhileInactive = true
+    }
+
+    func desktopSessionBecameActive() {
+        // A user switch can deliver screenIsUnlocked before this Aqua
+        // session owns the console. Never clear a lock just on activation.
+        guard notifiedScreenLocked, let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session[kCGSessionOnConsoleKey as String] as? Bool == true else { return }
+        let key = "CGSSessionScreenIsLocked"
+        if let locked = session[key] as? Bool {
+            if !locked { screenLockChanged(false) }
+        } else if unlockWhileInactive && session[key] == nil {
+            screenLockChanged(false)
+        }
+    }
+
+    func isSessionScreenLocked() -> Bool {
+        guard geteuid() >= 500 else { return false }
+        if notifiedScreenLocked { return true }
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
             return false
         }
         return (dict["CGSSessionScreenIsLocked"] as? Bool) == true
@@ -467,7 +521,9 @@ final class OPDFocusMonitor {
     /// pops keyboard on Secure Event Input rising edge (false -> true) and auto-hides when
     /// the password prompt closes (true -> false).
     private func checkSecureInputTransition(trigger: String) {
+        if unlockWhileInactive { desktopSessionBecameActive() }
         let nowSecure = IsSecureEventInputEnabled()
+        guard !notifiedScreenLocked else { return }
         let locked = nowSecure && isSessionScreenLocked()
         let prevLocked = wasScreenLocked
         wasScreenLocked = locked
@@ -477,6 +533,7 @@ final class OPDFocusMonitor {
         if locked {
             wasSecureInputActive = nowSecure
             if !prevLocked {
+                invalidateSessionRequests()
                 onScreenLockedDetected?()
             }
             return
@@ -526,6 +583,10 @@ final class OPDFocusMonitor {
         }
     }
 
+    private var isUnlockedDesktop: Bool {
+        geteuid() >= 500 && !isSessionScreenLocked()
+    }
+
     private func handleFrontAppChanged(pid: pid_t) {
         let myPID = ProcessInfo.processInfo.processIdentifier
         if pid == 0 || pid == myPID { return }
@@ -548,7 +609,9 @@ final class OPDFocusMonitor {
         // instead of waiting behind synchronous AXObserverAddNotification Mach IPCs.
         let foundEditable = evaluateFocusedElement(for: pid, trigger: "activate", allowHide: true)
 
-        if switched {
+        // activePID also identifies the fallback AX target when attachment fails.
+        // Retry missing desktop subscriptions here, never on each tap or drag.
+        if switched || (observer == nil && isUnlockedDesktop) {
             attachObserver(to: pid)
         }
 
@@ -579,8 +642,10 @@ final class OPDFocusMonitor {
         guard err == .success, let obs else { return }
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.08)
-        AXObserverAddNotification(obs, appElem, kAXFocusedUIElementChangedNotification as CFString, refcon)
-        AXObserverAddNotification(obs, appElem, kAXFocusedWindowChangedNotification as CFString, refcon)
+        let focusStatus = AXObserverAddNotification(obs, appElem, kAXFocusedUIElementChangedNotification as CFString, refcon)
+        let windowStatus = AXObserverAddNotification(obs, appElem, kAXFocusedWindowChangedNotification as CFString, refcon)
+        // Some apps support just one notification. Keep that subscription live.
+        if focusStatus != .success && windowStatus != .success && isUnlockedDesktop { return }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
 
         observer = obs
@@ -614,6 +679,7 @@ final class OPDFocusMonitor {
     }
 
     private func handleMouseDown(at loc: NSPoint, timestamp: CFTimeInterval, clickCount: Int, isLocal: Bool, fromHidTouch: Bool = false) {
+        guard timestamp > lastSessionChange, !isSessionScreenLocked() else { return }
         if debugLogging {
             opdKbdPerfLog(String(format: "[kbd-focus] mouseDown loc=(%.0f,%.0f) cc=%d local=%d hid=%d vis=%d dt=%.3f", loc.x, loc.y, clickCount, isLocal ? 1 : 0, fromHidTouch ? 1 : 0, (keyboard?.isVisible ?? false) ? 1 : 0, timestamp - lastTouchOrMouseDownTime))
         }
@@ -637,6 +703,8 @@ final class OPDFocusMonitor {
             pendingDoubleTapUpCheck = false
             return
         }
+        // AppKit's click count can include a click from the lock screen.
+        if clickCount == 1 { awaitingNewClickSequence = false }
         lastTapDownTime = timestamp
         lastTapScreenLoc = loc
         if suppressedElementHash != 0 {
@@ -647,7 +715,7 @@ final class OPDFocusMonitor {
         let isDoubleTap = kbd.doubleTapToShowEnabled && doubleTapDetector.recordMouseDown(
             timestamp: timestamp,
             location: loc,
-            clickCount: clickCount,
+            clickCount: awaitingNewClickSequence ? 1 : clickCount,
             maxInterval: maxInterval,
             maxDistance: 52.0
         )
@@ -707,7 +775,7 @@ final class OPDFocusMonitor {
     }
 
     private func evaluateDoubleTapShowAsync(at clickLoc: NSPoint, allowSelfPid: Bool, isFollowup: Bool) {
-        guard let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
+        guard !isSessionScreenLocked(), let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
             pendingDoubleTapUpCheck = false
             return
         }
@@ -840,7 +908,7 @@ final class OPDFocusMonitor {
                 if didEnableManualAx {
                     self.manualAxEnabledPIDs.insert(fallbackPid)
                 }
-                guard self.doubleTapGeneration == gen else { return }
+                guard self.doubleTapGeneration == gen, !self.isSessionScreenLocked() else { return }
                 guard let kbd = self.keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
                     self.pendingDoubleTapUpCheck = false
                     self.cancelDoubleTapBurst()
@@ -1065,9 +1133,7 @@ final class OPDFocusMonitor {
         if res.editable {
             // Never pop the Aqua-session virtual keyboard over macOS's native LockScreen
             // (e.g. spurious AXTextField focus on loginwindow while switching to OPDUnlock).
-            if (trigger == "ax_focus" || IsSecureEventInputEnabled()) && isSessionScreenLocked() {
-                return false
-            }
+            guard !isSessionScreenLocked() else { return false }
             lastFocusedElement = res.element
             lastFocusedPID = res.pid
             lastInputContextKind = res.inputContextKind

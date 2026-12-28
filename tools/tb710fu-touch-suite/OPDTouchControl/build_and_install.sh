@@ -45,10 +45,12 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
   "$SCRIPT_DIR/OPDLiquidGlassUI.swift" \
+  "$SCRIPT_DIR/LenovoPenRefresh.swift" \
   "$SCRIPT_DIR/OPDPopoverView.swift" \
   "$SCRIPT_DIR/OPDMainWindow.swift" \
   "$SCRIPT_DIR/OPDHardwareMonitorView.swift" \
   "$SCRIPT_DIR/OPDSettingsViews.swift" \
+  "$SCRIPT_DIR/LenovoPenPairing.swift" \
   "$SCRIPT_DIR/OPDUnlockSettingsView.swift" \
   "$SCRIPT_DIR/ControlWidgetReload.swift" \
   "$SCRIPT_DIR/Keyboard/OPDInputSourceManager.swift" \
@@ -60,11 +62,12 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/Keyboard/OPDMultiTouchKeyView.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardPanel.swift" \
   "$SCRIPT_DIR/Keyboard/OPDFocusMonitor.swift" \
+  "$SCRIPT_DIR/Keyboard/OPDLockKeyboard.swift" \
   "$OUT_DIR/OPDHidBridge.o" \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
-  -framework ApplicationServices -framework AVFoundation \
+  -framework ApplicationServices -framework AVFoundation -framework CoreBluetooth \
   -Xlinker -lc++ \
   -o "$APP/Contents/MacOS/OPDTouchControl"
 
@@ -79,6 +82,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>OPDTouchControl</string>
     <key>CFBundleIdentifier</key>
     <string>org.unixnu.OPDTouchControl</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>在你选择查找原装手写笔时发现设备，并连接你选中的手写笔。</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

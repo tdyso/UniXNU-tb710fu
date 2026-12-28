@@ -576,6 +576,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private let telemetry = OPDTelemetryStore()
     private var kbdController: OPDKeyboardController?
     private var focusMonitor: OPDFocusMonitor?
+    private var lockKeyboard: OPDLockKeyboard?
     private var statusItem: NSStatusItem?
     private var keyboardStatusItem: NSStatusItem?
     private var hudController: OPDGlassHUDController?
@@ -583,8 +584,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowController: OPDMainWindowController?
     private var transitionController: OPDRotationTransitionController?
     private var windowAdapter: OPDRotationWindowAdapter?
+    private var penRefresh: LenovoPenRefresh?
     private var lockKeyMonitor: Any?
     private var sessionActiveObserver: NSObjectProtocol?
+    private var screenSleepObserver: NSObjectProtocol?
+    private var screenWakeObserver: NSObjectProtocol?
     private var loginWindowKbdStarted = false
 
     private static var isLoginWindowSession: Bool {
@@ -646,7 +650,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         OPDUnlockDaemonClient.primeCacheAsync()
         focus.onScreenLockedDetected = { [weak self] in
+            self?.penRefresh?.setLocked(true)
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
+            self?.lockKeyboard?.reconcile()
         }
         kbd.onVisibilityChanged = { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -782,12 +788,30 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             suspensionBehavior: .deliverImmediately
         )
-        sessionActiveObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let wsnc = NSWorkspace.shared.notificationCenter
+        sessionActiveObserver = wsnc.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.focusMonitor?.desktopSessionBecameActive()
+            }
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
+        }
+        screenSleepObserver = wsnc.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            OPDUnlockDaemonClient.noteDisplayDidSleep()
+        }
+        screenWakeObserver = wsnc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            OPDUnlockDaemonClient.noteDisplayDidWake()
         }
         // Best-effort instant intercept of Ctrl+Cmd+Q before macOS renders native LockScreen
         lockKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
@@ -817,7 +841,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         telemetry.restoreBoardSettings()
+        penRefresh = LenovoPenRefresh()
+        penRefresh?.start()
         store.start()
+        lockKeyboard = OPDLockKeyboard(bridge: store.bridge)
+        lockKeyboard?.start()
         adapter.start()
         kbd.start()
         focus.start()
@@ -835,17 +863,24 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
+            self?.focusMonitor?.screenLockChanged(true)
+            self?.penRefresh?.setLocked(true)
             self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
+            self?.lockKeyboard?.reconcile()
         }
     }
 
     @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            self?.lockKeyboard?.reconcile()
             if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
                let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
                !onConsole {
+                self?.focusMonitor?.deferKeyboardUnlock()
                 return
             }
+            self?.focusMonitor?.screenLockChanged(false)
+            self?.penRefresh?.setLocked(false)
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
         }
     }
@@ -856,11 +891,26 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        lockKeyboard?.prepareToQuit() ?? .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        lockKeyboard?.stop()
+        penRefresh?.stop()
         DistributedNotificationCenter.default().removeObserver(self)
+        let wsnc = NSWorkspace.shared.notificationCenter
         if let obs = sessionActiveObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wsnc.removeObserver(obs)
             sessionActiveObserver = nil
+        }
+        if let obs = screenSleepObserver {
+            wsnc.removeObserver(obs)
+            screenSleepObserver = nil
+        }
+        if let obs = screenWakeObserver {
+            wsnc.removeObserver(obs)
+            screenWakeObserver = nil
         }
         if let m = lockKeyMonitor {
             NSEvent.removeMonitor(m)
