@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Host tests for tb710fu-sleep-forensics.py (no macOS or tablet required)."""
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -171,6 +173,36 @@ class CollectTests(unittest.TestCase):
             self.assertIn("RPMh: unavailable", sf.format_report(report))
             self.assertEqual(sf.main(argv), 0)
             self.assertEqual(json.loads(out.read_text())["sleep"]["sleep_count"], 1)
+
+
+class HostCommandTests(unittest.TestCase):
+    def test_run_host_avoids_devnull_and_degrades_on_ebadf(self):
+        """UniXNU ports may raise EBADF on devnull_fd; never abort the report."""
+        calls = []
+
+        class DummyCompleted:
+            returncode = 0
+            stdout = "pmset ok\n"
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            self.assertIsNot(kwargs.get("stderr"), subprocess.DEVNULL)
+            return DummyCompleted()
+
+        with unittest.mock.patch.object(sf.subprocess, "run", side_effect=fake_run):
+            rc, text = sf.run_host("pmset", ["-g", "log"])
+        self.assertEqual((rc, text), (0, "pmset ok\n"))
+        self.assertEqual(calls[0][1].get("timeout"), 20.0)
+
+        with unittest.mock.patch.object(sf.subprocess, "run",
+                                        side_effect=OSError(9, "Bad file descriptor")):
+            with unittest.mock.patch.object(sf.os, "popen",
+                                            return_value=unittest.mock.MagicMock(
+                                                __enter__=lambda self: self,
+                                                __exit__=lambda self, *a: False,
+                                                read=lambda: "fallback ok\n")):
+                rc, text = sf.run_host("pmset", ["-g", "log"])
+        self.assertEqual((rc, text), (0, "fallback ok\n"))
 
 
 if __name__ == "__main__":

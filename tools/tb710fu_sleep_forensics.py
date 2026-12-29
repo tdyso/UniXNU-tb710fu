@@ -25,7 +25,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -404,13 +406,28 @@ def decode_rpmh_counters(raw: bytes, rpmh_map: dict[str, Any],
     return result
 
 
-def run_host(cmd: str, cmd_args: list[str]) -> tuple[int, str]:
-    """Run a live macOS command if available; otherwise report unavailable."""
+def run_host(cmd: str, cmd_args: list[str], timeout: float = 20.0) -> tuple[int, str]:
+    """Run a live macOS command if available; otherwise report unavailable.
+
+    Do not use subprocess.DEVNULL here: on some UniXNU port builds opening or
+    closing the devnull_fd raises EBADF (Errno 9) inside _close_pipe_fds.
+    Capture stderr to PIPE instead, and fall back to os.popen if Popen still
+    fails so one broken host command never aborts the whole report.
+    """
     if shutil.which(cmd) is None:
         return 127, ""
-    proc = subprocess.run([cmd, *cmd_args], text=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
-    return proc.returncode, proc.stdout
+    argv = [cmd, *cmd_args]
+    try:
+        proc = subprocess.run(argv, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout)
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        try:
+            with os.popen(" ".join(shlex.quote(a) for a in argv)) as pipe:
+                return 0, pipe.read()
+        except OSError:
+            print(f"warning: {cmd} unavailable ({exc})", file=sys.stderr)
+            return 127, ""
 
 
 def collect(args: argparse.Namespace) -> dict[str, Any]:
@@ -423,7 +440,8 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     standby_text = args.standby_log.read_text(encoding="utf-8", errors="replace") if args.standby_log else ""
     if not standby_text and args.live and shutil.which("log"):
         _, standby_text = run_host("log", ["show", f"--last={args.log_window}", "--style=compact",
-                                           "--predicate", "eventMessage CONTAINS 'TB710FU Standby' OR eventMessage CONTAINS 'resume entries='"])
+                                           "--predicate", "eventMessage CONTAINS 'TB710FU Standby' OR eventMessage CONTAINS 'resume entries='"],
+                                   timeout=120.0)
     standby_records = parse_standby_log(standby_text, source=str(args.standby_log or "log show"))
 
     samples: list[BatterySample] = []
