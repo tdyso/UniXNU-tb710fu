@@ -20,20 +20,28 @@ has been performed yet; all device numbers below are placeholders to be filled b
 
 ### 2.1 Baseline overnight run (8–12 h, no kernel changes)
 
-Unplug the charger, close the cover or let it idle to sleep, and sample battery state every
-5 minutes for 12 hours (144 samples):
+**Important**: user-space processes are frozen while macOS sleeps. A `for ...; sleep 300; done`
+sampling loop therefore produces **no samples during sleep** and is misleading; do not use it.
+`summarize_curve` fits a slope from any two discharge samples at least 30 minutes apart
+(`min_span_s = 1800`), so one sample before sleep and one immediately after wake is enough for a
+valid overnight rate. Repeat across several sleep cycles to accumulate more points.
 
 ```sh
-# on the tablet
-for i in $(seq 1 144); do
-    python3 tools/tb710fu_sleep_forensics.py --live --samples-csv ~/tb710fu-discharge.csv >/dev/null
-    sleep 300
-done
-# generate the report from the recorded curve + pmset/log history
+# on the tablet, before sleep: unplug the charger, note boot-args / Wi-Fi / BT / cover state
+python3 tools/tb710fu_sleep_forensics.py --live \
+    --samples-csv ~/tb710fu-discharge.csv \
+    --output ~/tb710fu-before.json
+
+# close the cover / let it idle to sleep for 8-12 h; do not plug in power
+# immediately after wake:
 python3 tools/tb710fu_sleep_forensics.py --live \
     --samples-csv ~/tb710fu-discharge.csv \
     --output ~/tb710fu-overnight.json
 ```
+
+`--live` appends both `pmset -g batt` and `ioreg AppleSmartBattery` snapshots (coalesced when taken
+within the same second). If you want intermediate points, take one snapshot at each natural wake,
+or schedule a `launchd` `StartCalendarInterval` job (macOS runs missed calendar jobs on wake).
 
 Record alongside it: start/end capacity, room temperature, Wi-Fi/BT on/off, cover closed vs open,
 and whether `tb710fu-cdc=1` / `tb710fu-cam=1` were active. A healthy CX-collapsed s2idle target is
