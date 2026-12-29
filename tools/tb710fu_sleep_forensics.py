@@ -47,6 +47,8 @@ RESUME_RE = re.compile(r"resume\s+entries=(\d+)\s+reason=(\d+)\s+intid=(\d+).*?a
 KV_RE = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)=(-?\d+)")
 BATT_PCT_RE = re.compile(r"(\d{1,3})\s*%")
 BATT_STATE_RE = re.compile(r"\b(charging|discharging|fully charged)\b", re.IGNORECASE)
+BATT_AC_RE = re.compile(r"Now drawing from 'AC Power'|\bAC attached\b", re.IGNORECASE)
+BATT_BATTERY_RE = re.compile(r"Now drawing from 'Battery Power'", re.IGNORECASE)
 IOREG_KEY_RE = re.compile(r'^\s*"([A-Za-z0-9_]+)"\s*=\s*(-?\d+)(?:\s|$)')
 
 STANDBY_COUNTERS = ("ready", "fail", "entries", "phase", "reason", "intid", "ticks", "sp", "masked", "cf")
@@ -217,16 +219,24 @@ def summarize_standby(records: list[StandbyRecord]) -> dict[str, Any]:
 
 def parse_pmset_batt(text: str, epoch: float | None = None) -> BatterySample | None:
     """Parse `pmset -g batt`: percentage, charge/discharge state."""
+    # "not charging" must not be mistaken for an active charging state.
+    state_text = re.sub(r"\bnot\s+charging\b", "idle-ac", text, flags=re.IGNORECASE)
     pct_m = BATT_PCT_RE.search(text)
-    state_m = BATT_STATE_RE.search(text)
+    state_m = BATT_STATE_RE.search(state_text)
     if not pct_m and not state_m:
         return None
     state = state_m.group(1).lower() if state_m else None
+    if BATT_AC_RE.search(text):
+        external = True
+    elif BATT_BATTERY_RE.search(text):
+        external = False
+    else:
+        external = (state != "discharging") if state else None
     return BatterySample(
         epoch=epoch if epoch is not None else time.time(),
         percent=int(pct_m.group(1)) if pct_m else None,
         state=state,
-        external_connected=(state != "discharging") if state else None,
+        external_connected=external,
         source="pmset",
     )
 

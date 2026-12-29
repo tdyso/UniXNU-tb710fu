@@ -87,6 +87,20 @@ class BatteryTests(unittest.TestCase):
         self.assertEqual(s.state, "discharging")
         self.assertIs(s.external_connected, False)
 
+    def test_tb710fu_ac_attached_not_charging_excluded_from_discharge(self):
+        ac_text = ("Now drawing from 'AC Power'\n"
+                   "-InternalBattery-0 (id=7602275)\t91%; AC attached; not charging present: true\n")
+        s = sf.parse_pmset_batt(ac_text, 1000.0)
+        self.assertEqual(s.percent, 91)
+        self.assertIsNone(s.state)
+        self.assertIs(s.external_connected, True)
+        curve = sf.summarize_curve([
+            sf.BatterySample(epoch=1000.0, percent=91, external_connected=True, source="pmset"),
+            sf.BatterySample(epoch=1000.0 + 10 * 3600, percent=82, state="discharging",
+                             external_connected=False, source="pmset"),
+        ])
+        self.assertEqual(curve.verdict, "NO_DISCHARGE_SEGMENT")
+
     def test_ioreg_battery_parse(self):
         s = sf.parse_ioreg_battery(IOREG_SAMPLE, 1000.0)
         self.assertEqual(s.percent, 95)
