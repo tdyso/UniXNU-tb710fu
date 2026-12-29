@@ -80,6 +80,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17"],
     ),
     (
+        "tb710fu_power_contract",
+        "c++",
+        ["tests/tb710fu-power-contract.cpp"],
+        ["package"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_ucsi",
         "c++",
         ["tests/tb710fu_ucsi_test.cpp"],
@@ -294,6 +301,7 @@ def run_python_and_static_suite() -> list[CaseResult]:
         ("host-c", "tb710fu_input", [py, "scripts/check-tb710fu-input-host.py"]),
         ("static-verify", "verify_kernel_l1_series", [py, "tools/verify/verify_kernel_l1.py", "--check-series"]),
         ("static-verify", "check_refs", [py, "tools/verify/check_refs.py"]),
+        ("static-verify", "tb710fu_sleep_contract_audit", [py, "tools/tb710fu_sleep_contract_audit.py", "--check"]),
         ("static-verify", "tb710fu_bootargs_check", [py, "tools/tb710fu_bootargs.py", "--check"]),
         ("static-verify", "tb710fu_bootargs_registry", [py, "tools/tb710fu_bootargs.py", "--check-registry"]),
     ]

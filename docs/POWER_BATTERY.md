@@ -55,3 +55,9 @@ TB710FU has no direct AP-side fuel-gauge or charger ADC node; battery and USB-C 
   python3 scripts/check-tb710fu-power-host.py
   ```
 - **Limits**: When `adsp=2` or firmware is absent, `Tb710fuBattery` refuses to invent percentages (`native_battery_stats[0]` records `-1`/`-2`).
+
+## 5. Standby Power P0 (Measurement & Contract)
+
+For overnight discharge measurement, wake-reason forensics, and the driver vote-withdrawal
+contract (`package/Tb710fuPowerContract.h`), see [POWER_STANDBY_P0.md](POWER_STANDBY_P0.md).
+Quick static check: `python3 tools/tb710fu_sleep_contract_audit.py --check`.
