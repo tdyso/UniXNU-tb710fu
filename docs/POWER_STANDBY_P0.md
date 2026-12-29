@@ -43,6 +43,30 @@ python3 tools/tb710fu_sleep_forensics.py --live \
 within the same second). If you want intermediate points, take one snapshot at each natural wake,
 or schedule a `launchd` `StartCalendarInterval` job (macOS runs missed calendar jobs on wake).
 
+**Offline shell-capture mode** (recommended if Python `subprocess.Popen` fails on this UniXNU port
+with `OSError: [Errno 9] Bad file descriptor`): capture the raw command outputs in the shell and
+let the tool parse files only, with zero subprocess calls. File mtimes are used as sample times.
+
+```sh
+# before sleep
+pmset -g log > ~/b.before.pmset.log
+pmset -g batt > ~/b.before.batt.txt
+ioreg -r -c AppleSmartBattery -l > ~/b.before.ioreg.txt
+log show --last=12h --style=compact \
+  --predicate "eventMessage CONTAINS 'TB710FU Standby' OR eventMessage CONTAINS 'resume entries='" \
+  > ~/b.before.standby.log
+
+# ... sleep 8-12 h ...
+
+# immediately after wake (same four commands, .after.* names), then:
+python3 tools/tb710fu_sleep_forensics.py \
+  --pmset-log ~/b.after.pmset.log \
+  --standby-log ~/b.after.standby.log \
+  --pmset-batt-file ~/b.before.batt.txt --pmset-batt-file ~/b.after.batt.txt \
+  --ioreg-file ~/b.before.ioreg.txt --ioreg-file ~/b.after.ioreg.txt \
+  --output ~/tb710fu-overnight.json
+```
+
 Record alongside it: start/end capacity, room temperature, Wi-Fi/BT on/off, cover closed vs open,
 and whether `tb710fu-cdc=1` / `tb710fu-cam=1` were active. A healthy CX-collapsed s2idle target is
 in the ~2% / night range (OnePlus SM8750 reference); treat anything materially higher as a signal

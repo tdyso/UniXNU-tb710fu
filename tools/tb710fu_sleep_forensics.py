@@ -447,6 +447,18 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     samples: list[BatterySample] = []
     for f in args.samples_csv:
         samples.extend(read_csv_samples(f))
+    # Offline shell-captured files: mtime is the sample timestamp. This path
+    # avoids spawning subprocesses entirely (needed on ports where Popen fails).
+    for f in args.pmset_batt_file:
+        s = parse_pmset_batt(f.read_text(encoding="utf-8", errors="replace"),
+                             epoch=f.stat().st_mtime)
+        if s:
+            samples.append(s)
+    for f in args.ioreg_file:
+        s = parse_ioreg_battery(f.read_text(encoding="utf-8", errors="replace"),
+                                epoch=f.stat().st_mtime)
+        if s:
+            samples.append(s)
     if args.live and shutil.which("pmset"):
         rc, txt = run_host("pmset", ["-g", "batt"])
         if rc == 0:
@@ -528,6 +540,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--standby-log", type=Path, help="fixture file containing TB710FU Standby / resume lines")
     p.add_argument("--samples-csv", type=Path, action="append", default=[],
                    help="discharge sample CSV (input, and latest live sample is appended to the first)")
+    p.add_argument("--pmset-batt-file", type=Path, action="append", default=[],
+                   help="offline `pmset -g batt` output file (repeatable, mtime = sample time)")
+    p.add_argument("--ioreg-file", type=Path, action="append", default=[],
+                   help="offline `ioreg -r -c AppleSmartBattery -l` file (repeatable, mtime = sample time)")
     p.add_argument("--rpmh-map", type=Path, help="board-derived JSON counter map (version 1)")
     p.add_argument("--rpmh-dump", type=Path, help="raw AOP/APPS RSC register dump matching --rpmh-map")
     p.add_argument("--rpmh-baseline", type=Path, help="previous JSON report for counter deltas")
@@ -539,7 +555,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if not (args.live or args.pmset_log or args.standby_log or args.samples_csv):
+    if not (args.live or args.pmset_log or args.standby_log or args.samples_csv
+            or args.pmset_batt_file or args.ioreg_file):
         args.live = True
     report = collect(args)
     if args.output:

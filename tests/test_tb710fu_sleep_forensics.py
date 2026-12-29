@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for tb710fu-sleep-forensics.py (no macOS or tablet required)."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -173,6 +174,24 @@ class CollectTests(unittest.TestCase):
             self.assertIn("RPMh: unavailable", sf.format_report(report))
             self.assertEqual(sf.main(argv), 0)
             self.assertEqual(json.loads(out.read_text())["sleep"]["sleep_count"], 1)
+
+    def test_offline_shell_files_produce_discharge_curve(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            t0 = 1767000000.0
+            before = d / "before.ioreg"
+            after = d / "after.ioreg"
+            before.write_text(IOREG_SAMPLE)  # 8400/8860 = 95%
+            after.write_text(IOREG_SAMPLE.replace('"CurrentCapacity" = 8400',
+                                                  '"CurrentCapacity" = 7600'))  # 86%
+            os.utime(before, (t0, t0))
+            os.utime(after, (t0 + 10 * 3600, t0 + 10 * 3600))
+            argv = ["--ioreg-file", str(before), "--ioreg-file", str(after),
+                    "--output", str(d / "report.json")]
+            report = sf.collect(sf.build_parser().parse_args(argv))
+            self.assertEqual(report["discharge"]["samples"], 2)
+            self.assertAlmostEqual(report["discharge"]["percent_drop"], 9.0, places=1)
+            self.assertAlmostEqual(report["discharge"]["percent_per_hour"], 0.9, places=2)
 
 
 class HostCommandTests(unittest.TestCase):
